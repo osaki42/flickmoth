@@ -25,6 +25,6 @@ jobs:
           ffmpeg -v error -f lavfi -i testsrc=s=1280x720:r=24:d=40 -f lavfi -i sine=d=40 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac tools/film.mkv
           printf '1\n00:00:00,000 --> 00:00:39,000\nHello\n' > tools/eng.srt
           python3 tools/test_plugin.py > plugin.log 2>&1 &
-          sleep 2
+          curl -sf --retry 20 --retry-delay 1 --retry-connrefused -o /dev/null http://127.0.0.1:8932/manifest.json
           build/Flickmoth.app/Contents/MacOS/flickmoth --data "$RUNNER_TEMP/data" --steps "wait,link:http://127.0.0.1:8932/manifest.json,add,wait,home,search:night of the living dead,wait,show:0,wait,play:0,sleep:10,report,quit" 2>&1 | tee run.log
           grep -q "film_ok 1" run.log
