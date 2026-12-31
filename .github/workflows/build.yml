@@ -1,0 +1,26 @@
+# Follows the README's install steps on a clean Mac.
+name: Build
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.20
+      - name: Install mpv
+        run: brew install mpv
+      - name: Test and build
+        run: ./build.sh
+      - name: Open the app
+        timeout-minutes: 3
+        run: |
+          build/Flickmoth.app/Contents/MacOS/flickmoth --data "$RUNNER_TEMP/data" --steps "wait,report,quit" 2>&1 | tee run.log
+          grep -q "page home" run.log

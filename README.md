@@ -22,14 +22,17 @@ Early version (0.1.0), for Macs with Apple silicon and macOS 13 or later.
 ## Install
 There is no ready-made download yet, so you build it yourself.
 
-You need Apple's command line tools, Blood 0.0.20 and mpv.
+You need a Mac with Apple silicon, macOS 15 or later, [Homebrew](https://brew.sh) and Apple's command line tools (`xcode-select --install`).
 
 ```sh
-xcode-select --install
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.20
 brew install mpv
-./build.sh            # tests, then builds build/Flickmoth.app
-./build.sh install    # also replaces /Applications/Flickmoth.app
+git clone https://github.com/osaki42/flickmoth.git
+cd flickmoth
+./build.sh install    # tests, builds, and puts Flickmoth in Applications
 ```
+
+`./build.sh` alone builds `build/Flickmoth.app` without installing it.
 
 An app built with Homebrew's mpv needs Homebrew's mpv to stay installed, so it won't run on another Mac.
 
