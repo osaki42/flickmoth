@@ -76,10 +76,14 @@ static void *gl_symbol(void *x, const char *name) { (void)x; return dlsym(RTLD_D
 
 int32_t pl_start(uint32_t quiet) {
     NSWindow *win = NSApp.windows.firstObject;
-    if (!win) return 0;
-    CGLPixelFormatAttribute want[] = { kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_3_2_Core, kCGLPFAAccelerated, kCGLPFADoubleBuffer, kCGLPFAAllowOfflineRenderers, kCGLPFASupportsAutomaticGraphicsSwitching, 0 };
+    if (!win) { fprintf(stderr, "player: no window\n"); return 0; }
+    CGLPixelFormatAttribute want[] = { kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_3_2_Core, kCGLPFADoubleBuffer, kCGLPFAAllowOfflineRenderers, kCGLPFASupportsAutomaticGraphicsSwitching, kCGLPFAAccelerated, 0 };
     GLint n = 0;
-    if (CGLChoosePixelFormat(want, &pix, &n) != kCGLNoError || !pix || CGLCreateContext(pix, NULL, &gl) != kCGLNoError) return 0;
+    if (CGLChoosePixelFormat(want, &pix, &n) != kCGLNoError || !pix) {   // no graphics chip, as in a virtual Mac: draw without one
+        want[sizeof want / sizeof *want - 2] = 0;
+        CGLChoosePixelFormat(want, &pix, &n);
+    }
+    if (!pix || CGLCreateContext(pix, NULL, &gl) != kCGLNoError) { fprintf(stderr, "player: no OpenGL\n"); return 0; }
     mp = mpv_create();
     if (!mp) return 0;
     const char *opts[][2] = { { "vo", "libmpv" }, { "hwdec", "videotoolbox" }, { "keep-open", "yes" }, { "sub-auto", "fuzzy" }, { "force-window", "no" }, { "ytdl", "no" }, { "volume-max", "200" }, { "slang", "eng,en" }, { "network-timeout", "30" },
@@ -87,13 +91,13 @@ int32_t pl_start(uint32_t quiet) {
         { "demuxer-max-bytes", "96MiB" }, { "demuxer-max-back-bytes", "32MiB" } };
     for (size_t i = 0; i < sizeof opts / sizeof *opts; i++) mpv_set_option_string(mp, opts[i][0], opts[i][1]);
     if (quiet) mpv_set_option_string(mp, "volume", "5");
-    if (mpv_initialize(mp) < 0) return 0;
+    if (mpv_initialize(mp) < 0) { fprintf(stderr, "player: mpv did not start\n"); return 0; }
     CGLSetCurrentContext(gl);
     GLInit init = { gl_symbol, NULL };
     Param ps[] = { { API_TYPE, "opengl" }, { GL_INIT, &init }, { 0, NULL } };
     int made = mpv_render_context_create(&rc, mp, ps);
     CGLSetCurrentContext(NULL);
-    if (made < 0) return 0;
+    if (made < 0) { fprintf(stderr, "player: mpv could not draw (%d)\n", made); return 0; }
     queue = dispatch_queue_create("flickmoth.draw", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     layer = [FilmLayer new]; layer.asynchronous = NO; layer.needsDisplayOnBoundsChange = YES; layer.opaque = YES;
     layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
