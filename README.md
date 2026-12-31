@@ -1,6 +1,8 @@
 # Flickmoth
 
-A small, fast film app for the Mac: find a title, pick a stream, watch. Written in [Blood](https://github.com/anomalyco/blood), with [mpv](https://mpv.io) playing the video.
+A small, fast film app for the Mac: find a title, pick a stream, watch. Written in [Blood](https://github.com/anomalyco/blood), with [mpv](https://mpv.io) playing the video. Works with Stremio plugins. Free and open source.
+
+![Searching for films in Flickmoth](docs/search.png)
 
 **Flickmoth hosts no films and comes with no plugin that supplies streams.** It plays your own files, and what the plugins you add give it. Use it only for things you have the right to watch.
 
@@ -17,7 +19,9 @@ Early version (0.1.0), for Macs with Apple silicon and macOS 13 or later.
 - **Open file:** drop a film on the window, or press Cmd+O.
 - **Four themes:** Moth, Midnight, Velvet and Forest.
 
-## Build
+## Install
+There is no ready-made download yet, so you build it yourself.
+
 You need Apple's command line tools, Blood 0.0.20 and mpv.
 
 ```sh
@@ -28,6 +32,33 @@ brew install mpv
 ```
 
 An app built with Homebrew's mpv needs Homebrew's mpv to stay installed, so it won't run on another Mac.
+
+## Plugins
+Flickmoth works with Stremio's plugins (add-ons) for movies and shows, unchanged: lists, film details, streams and subtitles. You can browse Stremio's official and community plugins inside the app.
+
+![Browsing plugins](docs/plugins.png)
+
+**Add one from the app**
+1. Open **Plugins** and choose **Browse**.
+2. Search, or pick Lists, Streams or Subtitles.
+3. Press **Add**. If it says **Set up**, the plugin's website opens: choose your options there, copy the install link it gives you, and add it as below.
+
+**Add one with a link**
+1. On the plugin's website, copy its install link. It starts with `stremio://` or `https://` and usually ends in `/manifest.json`.
+2. In Flickmoth, open **Plugins > Yours**, paste it and press **Add**.
+
+Under **Yours** you can see whether each plugin is working, and configure, turn off or remove it.
+
+**Watch something**
+1. Search for a title and open it.
+2. Pick a stream under **Watch**. If there are none, add a plugin that supplies streams.
+
+![A film's page](docs/film.png)
+
+**Good to know**
+- Flickmoth can't play torrents directly, so torrent-only streams are greyed out. If a plugin supports a service such as Real-Debrid, set that up on the plugin's website and it gives web links, which do play.
+- Live TV channels and other kinds of plugin are not supported.
+- Built in, for lists and film pages only: Cinemeta, Streaming Catalogs and Mubi. None needs a key.
 
 ## Player keys
 | Key | Does |
@@ -42,12 +73,8 @@ An app built with Homebrew's mpv needs Homebrew's mpv to stay installed, so it w
 | Shift+N | Next episode |
 | F, Esc | Full screen, go back |
 
-## Plugins
-Flickmoth uses plugins made for Stremio, unchanged. Browse them in the app or paste an install link; `flickmoth://` links open the app, which asks before adding.
-
-- Only web links play. Torrent-only streams are greyed out.
-- Built in, for lists and film pages only: Cinemeta, Streaming Catalogs and Mubi. None needs a key.
-- To make one, build a website that answers `/manifest.json`, `/catalog`, `/meta`, `/stream` and `/subtitles`. `tools/test_plugin.py` is a small example.
+## Making a plugin
+Build a website that answers `/manifest.json`, `/catalog`, `/meta`, `/stream` and `/subtitles`, as for Stremio. `tools/test_plugin.py` is a small example.
 
 ## Your data
 Everything is in small files in `~/Library/Application Support/Flickmoth`. There is no account and no tracking by Flickmoth. Searches and titles you open go to Cinemeta, TMDB (with a key) and your plugins.
@@ -79,7 +106,7 @@ build/Flickmoth.app/Contents/MacOS/flickmoth --data /tmp/flickmoth-test \
 Bug reports and small pull requests are welcome. Run `./build.sh` first; see [ROADMAP.md](ROADMAP.md) for ideas.
 
 ## Licence and credits
-[GPL-3.0](LICENSE). A built app includes or uses mpv and FFmpeg, which have their own licences.
+[GPL-3.0](LICENSE): free to use, change and share. If you share a changed version, share its code under the same licence. A built app includes or uses mpv and FFmpeg, which have their own licences.
 
 This product uses the TMDB API but is not endorsed or certified by TMDB. Information courtesy of IMDb (https://www.imdb.com). Used with permission. IMDb's ratings file is for personal, non-commercial use.
 

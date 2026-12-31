@@ -7,6 +7,7 @@
 # Clips and pictures used while testing
 *.mkv
 *.png
+!/docs/*.png
 *.ppm
 *.srt
 
