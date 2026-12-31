@@ -1,0 +1,243 @@
+/// The watch diary and the Stats page. The diary holds one line per title and day, and never leaves this computer.
+namespace flickmoth
+
+pub struct Viewing { day: u64, hour: u64, secs: u64, id: str, kind: str, name: str, episode: str, genres: str, done: bool }
+pub struct Stats { secs: u64, films: u64, episodes: u64, streak: u64, bars: Vec<(str, u64)>, top: Vec<(str, u64)>, genres: Vec<(str, u64)>, habit: str }
+
+pub const PERIODS: [str; 4] = ["This week", "This month", "This year", "All time"]
+const WEEKDAYS: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// Days since 1970 for a date.
+fn day_number(year: u64, month: u64, day: u64) -> u64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y % 400
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// Adds time really spent watching. Pauses, loading and skipped parts never get here.
+pub fn App.watched_for(mut s: App, ns: u64) {
+    s.diary_ns += ns
+    if s.diary_ns < 1000000000 || s.play_id.len() == 0 { return }
+    let secs = s.diary_ns / 1000000000
+    s.diary_ns = s.diary_ns % 1000000000
+    let day = s.now / 86400
+    let done = s.length > 0.0 && finished(s.at, s.length)
+    let genres = if s.open.id == s.play_id { s.open.genres.clone() } else { "" }
+    s.diary_dirty = true
+    let i = s.diary.len()
+    while i > 0 && s.diary[i - 1].day == day {
+        i -= 1
+        if s.diary[i].id == s.play_id && s.diary[i].episode == s.play_episode {
+            s.diary[i].secs += secs
+            if done { s.diary[i].done = true }
+            if s.diary[i].genres.len() == 0 { s.diary[i].genres = genres }
+            return
+        }
+    }
+    s.diary.push(Viewing { day, hour: s.now % 86400 / 3600, secs, id: s.play_id.clone(), kind: s.play_kind.clone(), name: s.play_name.clone(), episode: s.play_episode.clone(), genres, done })
+}
+
+pub fn diary_text(diary: Vec<Viewing>) -> str {
+    let out = ""
+    for x in diary { out.push("${x.day}\t${x.hour}\t${x.secs}\t${clean_field(x.id)}\t${clean_field(x.kind)}\t${clean_field(x.name)}\t${clean_field(x.episode)}\t${clean_field(x.genres)}\t${if x.done { "1" } else { "0" }}\n") }
+    out
+}
+
+pub fn read_diary(text: str) -> Vec<Viewing> {
+    let out: Vec<Viewing> = []
+    for line in text.split("\n") {
+        let f = line.split("\t")
+        if f.len() < 9 { continue }
+        if parse_num(f[0]) is .Some(day) && parse_num(f[1]) is .Some(hour) && parse_num(f[2]) is .Some(secs) && hour < 24 {
+            out.push(Viewing { day, hour, secs, id: f[3].clone(), kind: f[4].clone(), name: f[5].clone(), episode: f[6].clone(), genres: f[7].clone(), done: f[8].trim() == "1" })
+        }
+    }
+    out
+}
+
+fn add_time(mut list: Vec<(str, u64)>, name: str, secs: u64) {
+    for i in 0..list.len() { if list[i].0 == name { list[i].1 += secs; return } }
+    list.push((name.clone(), secs))
+}
+
+/// The five largest, largest first.
+fn largest(list: Vec<(str, u64)>) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for x in list {
+        let at = out.len()
+        while at > 0 && out[at - 1].1 < x.1 { at -= 1 }
+        if at < 5 { try { out.insert(at, x.clone())? } catch { std.NotFound { .. } => {} } }
+        while out.len() > 5 { try { let _ = out.remove(5)? } catch { std.NotFound { .. } => { break } } }
+    }
+    out
+}
+
+fn place_of_most(counts: Vec<u64>) -> u64 { let best: u64 = 0; for i in 0..counts.len() { if counts[i] > counts[best] { best = i } }; best }
+
+pub fn stats_of(diary: Vec<Viewing>, now: u64, period: u64) -> Stats {
+    let today = now / 86400
+    let date = date_of(now)
+    let year = parse_num("${date[0..4]}") ?? 1970
+    let month = parse_num("${date[5..7]}") ?? 1
+    let from = if period == 0 { today - (today + 3) % 7 } else if period == 1 { day_number(year, month, 1) } else if period == 2 { day_number(year, 1, 1) } else { 0 }
+    let out = Stats { secs: 0, films: 0, episodes: 0, streak: 0, bars: [], top: [], genres: [], habit: "" }
+    if period == 1 {
+        let next = if month == 12 { day_number(year + 1, 1, 1) } else { day_number(year, month + 1, 1) }
+        for d in 1..next - from + 1 { out.bars.push((if d == 1 || d % 5 == 0 { "$d" } else { "" }, 0)) }
+    } else if period == 2 { for m in MONTHS { out.bars.push((m.clone(), 0)) } } else { for d in WEEKDAYS { out.bars.push(("${d[0..3]}", 0)) } }
+    let titles: Vec<(str, u64)> = []       // by id, so two films with one name stay apart
+    let names: Vec<str> = []
+    let genres: Vec<(str, u64)> = []
+    let seen: Vec<(str, u64)> = []
+    let days: Vec<u64> = []
+    let weekdays: Vec<u64> = [0, 0, 0, 0, 0, 0, 0]
+    let hours: Vec<u64> = []
+    for _ in 0..24u64 { hours.push(0) }
+    for x in diary {
+        if x.day < from || x.day > today || x.secs < 60 { continue }     // under a minute is only a look
+        out.secs += x.secs
+        let bar = if period == 1 { x.day - from } else if period == 2 { (parse_num("${date_of(x.day * 86400)[5..7]}") ?? 1) - 1 } else { (x.day + 3) % 7 }
+        if bar < out.bars.len() { out.bars[bar].1 += x.secs }
+        weekdays[(x.day + 3) % 7] += x.secs
+        hours[x.hour] += x.secs
+        let had = titles.len()
+        add_time(mut titles, x.id, x.secs)
+        if titles.len() > had { names.push(x.name.clone()) }
+        for g in x.genres.split(", ") { if g.trim().len() > 0 { add_time(mut genres, g.trim(), x.secs) } }
+        // Ten minutes counts as watched; so does reaching the end of something shorter.
+        add_time(mut seen, "${x.kind}\t${x.id}\t${x.episode}", if x.done { x.secs + 600 } else { x.secs })
+        if days.len() == 0 || days[days.len() - 1] != x.day { days.push(x.day) }
+    }
+    for x in seen { if x.1 >= 600 { if x.0.starts_with("series\t") { out.episodes += 1 } else { out.films += 1 } } }
+    for i in 0..titles.len() { titles[i].0 = names[i].clone() }
+    out.top = largest(titles)
+    out.genres = largest(genres)
+    if days.len() >= 5 {
+        let h = place_of_most(hours)
+        out.habit = "You watch most on ${WEEKDAYS[place_of_most(weekdays)]}s, and usually start around ${if h % 12 == 0 { 12 } else { h % 12 }} ${if h < 12 { "AM" } else { "PM" }}."
+    }
+    // Days in a row up to today, or up to yesterday while today is still open.
+    let i = diary.len()
+    let want = today
+    while i > 0 {
+        i -= 1
+        if diary[i].secs < 60 { continue }
+        let d = diary[i].day
+        if d == want { out.streak += 1; if want == 0 { break }; want -= 1 }
+        else if d < want { if out.streak == 0 && want == today && d + 1 == today { out.streak = 1; want = if d == 0 { 0 } else { d - 1 } } else { break } }
+    }
+    out
+}
+
+pub fn time_text(secs: u64) -> str {
+    let m = secs / 60
+    if m < 60 { "$m min" } else if m % 60 == 0 { "${m / 60} h" } else { "${m / 60} h ${m % 60} min" }
+}
+
+fn tile(th: Look, mut v: ui.View<Msg>, ix: u64, value: str, label: str) {
+    let look = v.style(ui.Style { radius: 10.0, bg: .Some(th.grey(28u8)), pad: ui.Insets.xy(16.0, 14.0) })
+    v.col_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: look }) { mut v =>
+        v.text("v", value, v.style(ink(20.0, ui.FACE_SEMIBOLD, th.grey(245u8))))
+        v.text("l", label, v.style(ink(12.0, ui.FACE_REGULAR, th.grey(150u8))))
+    }
+}
+
+fn ranking(th: Look, mut v: ui.View<Msg>, key: str, title: str, list: Vec<(str, u64)>, room: f32) {
+    let look = v.style(ui.Style { radius: 10.0, bg: .Some(th.grey(28u8)), pad: ui.Insets.xy(16.0, 14.0) })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: look }) { mut v =>
+        v.text("t", title, v.style(ink(13.0, ui.FACE_MEDIUM, th.grey(150u8))))
+        if list.len() == 0 { v.text("none", "Nothing yet", v.style(ink(13.0, ui.FACE_REGULAR, th.grey(140u8)))) }
+        for i in 0..list.len() {
+            v.row_ix(i, ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                v.col("n", ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("n", cut(list[i].0, (room / 7.6).to_u64()), v.style(ink(13.0, ui.FACE_REGULAR, th.grey(235u8)))) }
+                v.text("s", time_text(list[i].1), v.style(ink(12.0, ui.FACE_REGULAR, th.grey(150u8))))
+            }
+        }
+    }
+}
+
+fn App.watched_nothing(s: App) -> bool { for x in s.diary { if x.secs >= 60 { return false } }; true }
+
+const TALL: f32 = 110.0
+
+pub fn draw_stats(s: App, mut v: ui.View<Msg>) {
+    let th = s.look()
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 0.0 } })
+    let st = stats_of(s.diary, s.now, s.period)
+    v.col("stats", ui.Box { h: .Fill, gap: 14.0, style: pad }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(36.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.col("title", ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("h", "Stats", v.style(ink(24.0, ui.FACE_SEMIBOLD, th.grey(245u8)))) }
+            for i in 0..4u64 { chip(th, mut v, i, PERIODS[i], s.period == i, .Period(i)) }
+        }
+        if s.watched_nothing() { message(th, mut v, "Nothing to count yet", "Watch something, and your time shows up here") } else {
+            v.scroll("all", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+                v.row("tiles", ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
+                    tile(th, mut v, 0, time_text(st.secs), "Watched")
+                    tile(th, mut v, 1, "${st.films}", if st.films == 1 { "Film" } else { "Films" })
+                    tile(th, mut v, 2, "${st.episodes}", if st.episodes == 1 { "Episode" } else { "Episodes" })
+                    tile(th, mut v, 3, "${st.streak}", if st.streak == 1 { "Day in a row" } else { "Days in a row" })
+                }
+                let most: u64 = 1
+                for b in st.bars { most = std.num.max<u64>(most, b.1) }
+                let few = st.bars.len() <= 12
+                v.row("chart", ui.Box { h: .Hug, gap: if few { 14.0 } else { 4.0 }, style: v.style(ui.Style { radius: 10.0, bg: .Some(th.grey(28u8)), pad: ui.Insets.xy(16.0, 14.0) }) }) { mut v =>
+                    for i in 0..st.bars.len() {
+                        let secs = st.bars[i].1
+                        let tall = if secs == 0 { 2.0 } else { std.num.max<f32>((TALL * (secs.to_f64() / most.to_f64()).to_f32()).floor(), 4.0) }
+                        v.col_ix(i, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                            v.rect("above", ui.Box { h: .Fixed(TALL - tall + 1.0) })
+                            if few { v.text("s", if secs >= 60 { short_time(secs) } else { " " }, v.style(ink(11.0, ui.FACE_REGULAR, th.grey(150u8)))) }
+                            v.rect("bar", ui.Box { w: .Fill, h: .Fixed(tall), style: v.style(ui.Style { radius: if few { 4.0 } else { 2.0 }, bg: .Some(if secs == 0 { th.grey(46u8) } else { th.accent() }) }) })
+                            v.text("d", if st.bars[i].0.len() > 0 { st.bars[i].0.clone() } else { " " }, v.style(ink(11.0, ui.FACE_REGULAR, th.grey(150u8))))
+                        }
+                    }
+                }
+                let half = (s.w - SIDE - 60.0) / 2.0 - 120.0
+                v.row("lists", ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
+                    ranking(th, mut v, "titles", "Most watched", st.top, half)
+                    ranking(th, mut v, "genres", "Genres", st.genres, half)
+                }
+                if st.habit.len() > 0 { v.text("habit", st.habit, v.style(ink(13.0, ui.FACE_REGULAR, th.grey(170u8)))) }
+                v.rect("end", ui.Box { h: .Fixed(16.0) })
+            }
+        }
+    }
+}
+
+fn short_time(secs: u64) -> str { if secs < 3600 { "${secs / 60}m" } else { "${secs / 3600}.${secs % 3600 / 360}h" } }
+
+fn viewing(day: u64, secs: u64, id: str, kind: str, ep: str, done: bool) -> Viewing { Viewing { day, hour: 22, secs, id: id.clone(), kind: kind.clone(), name: "N$id", episode: ep.clone(), genres: "Drama, Crime", done } }
+
+test "stats count real days, titles and streaks" {
+    assert day_number(1970, 1, 1) == 0 && day_number(2026, 12, 24) == 1798070400 / 86400 && day_number(2024, 2, 29) == 1709164800 / 86400
+    let t = day_number(2026, 12, 24)      // a Thursday
+    let d: Vec<Viewing> = [viewing(t - 30, 7200, "a", "movie", "", true), viewing(t - 3, 3600, "s", "series", "s:1:1", true), viewing(t - 2, 300, "s", "series", "s:1:2", false), viewing(t - 1, 400, "b", "movie", "", true), viewing(t - 1, 1200, "s", "series", "s:1:2", false)]
+    let week = stats_of(d, t * 86400 + 100, 0)
+    assert week.secs == 5500 && week.films == 1 && week.episodes == 2 && week.streak == 3
+    assert week.bars.len() == 7 && week.bars[0].1 == 3600 && week.bars[2].1 == 1600 && week.top[0].0 == "Ns" && week.top[0].1 == 5100
+    assert stats_of(d, t * 86400, 1).bars.len() == 31 && stats_of(d, t * 86400, 3).films == 2
+    let year = stats_of(d, t * 86400, 2)
+    assert year.bars[10].1 == 7200 && year.bars[11].1 == 5500 && year.genres.len() == 2
+    assert stats_of(d, (t + 1) * 86400, 0).streak == 0
+    assert stats_of([viewing(t, 59, "a", "movie", "", true)], t * 86400, 3).streak == 0
+    let back = read_diary("${diary_text(d)}broken\n1\t99\t5\ta\tb\tc\td\te\t1\n")
+    assert back.len() == 5 && back[4].secs == 1200 && back[4].episode == "s:1:2" && back[0].done
+    assert time_text(59) == "0 min" && time_text(3600) == "1 h" && time_text(67200) == "18 h 40 min"
+}
+
+test "watch time adds up per title and day" {
+    let s = App.new()
+    s.now = 86400 * 100 + 3600 * 21
+    s.play_id = "tt1"; s.play_kind = "movie"; s.play_name = "A"; s.length = 100.0; s.at = 10.0
+    for _ in 0..25u64 { s.watched_for(100000000) }
+    assert s.diary.len() == 1 && s.diary[0].secs == 2 && s.diary[0].hour == 21 && !s.diary[0].done
+    s.at = 99.0
+    s.now += 86400
+    s.watched_for(1500000000)
+    assert s.diary.len() == 2 && s.diary[1].secs == 2 && s.diary[1].done
+    s.remove_seen("tt1")
+    assert s.diary.len() == 0
+}

@@ -1,0 +1,175 @@
+/// TMDB, the backup for Cinemeta: its lists, search and film pages, turned into the same titles and episodes plugins give.
+/// TMDB has its own numbers. Stream plugins know IMDb's, so every title is looked up once to learn that one.
+namespace flickmoth
+
+const TMDB: str = "https://api.themoviedb.org/3"
+/// Same names and order as Cinemeta's, so the chosen list stays put when one takes over from the other.
+pub const TMDB_LISTS: [str; 3] = ["Popular", "New", "Featured"]
+/// For films and for shows, in the order of the Genre menu. Where TMDB has no such genre, its keyword is used.
+const TMDB_GENRES: [(str, str); 20] = [
+    ("", ""), ("with_genres=28", "with_genres=10759"), ("with_genres=12", "with_genres=10759"), ("with_genres=16", "with_genres=16"), ("with_keywords=5565", "with_keywords=5565")
+    ("with_genres=35", "with_genres=35"), ("with_genres=80", "with_genres=80"), ("with_genres=99", "with_genres=99"), ("with_genres=18", "with_genres=18"), ("with_genres=10751", "with_genres=10751")
+    ("with_genres=14", "with_genres=10765"), ("with_genres=36", "with_keywords=15126%7C282633"), ("with_genres=27", "with_keywords=315058"), ("with_genres=9648", "with_genres=9648"), ("with_genres=10749", "with_keywords=9840")
+    ("with_genres=878", "with_genres=10765"), ("with_keywords=6075", "with_keywords=6075"), ("with_genres=53", "with_keywords=316362"), ("with_genres=10752", "with_genres=10768"), ("with_genres=37", "with_genres=37")
+]
+const GENRE_NAMES: [(str, str); 24] = [
+    ("28", "Action"), ("12", "Adventure"), ("16", "Animation"), ("35", "Comedy"), ("80", "Crime"), ("99", "Documentary"), ("18", "Drama"), ("10751", "Family"), ("14", "Fantasy"), ("36", "History"), ("27", "Horror"), ("10402", "Music")
+    ("9648", "Mystery"), ("10749", "Romance"), ("878", "Sci-Fi"), ("53", "Thriller"), ("10752", "War"), ("37", "Western"), ("10759", "Action, Adventure"), ("10762", "Kids"), ("10764", "Reality"), ("10765", "Sci-Fi, Fantasy"), ("10767", "Talk"), ("10768", "War")
+]
+/// In the order of the Country menu.
+const LANDS: [str; 27] = ["", "FR%7CDE%7CIT%7CES%7CPT%7CGB%7CIE%7CBE%7CNL%7CLU%7CCH%7CAT%7CDK%7CSE%7CNO%7CFI%7CIS%7CPL%7CCZ%7CSK%7CHU%7CRO%7CBG%7CGR%7CRS%7CHR%7CUA%7CEE%7CLT", "AR", "AU", "BE", "BR", "CA", "CN", "DK", "FI", "FR", "DE", "HK", "IN", "IR", "IT", "JP", "MX", "NL", "NO", "PL", "RU", "KR", "ES", "SE", "GB", "US"]
+
+pub fn tmdb_link(path: str, extra: str, key: str) -> str { "$TMDB/$path?${extra}${if extra.len() > 0 { "&" } else { "" }}api_key=$key" }
+
+/// The date, as 2026-12-24, from seconds since 1970.
+pub fn date_of(when: u64) -> str {
+    let z = when / 86400 + 719468
+    let era = z / 146097
+    let doe = z % 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    "${yoe + era * 400 + (if month <= 2 { 1 } else { 0 })}-${two(month)}-${two(doy - (153 * mp + 2) / 5 + 1)}"
+}
+
+/// One page of a list, already filtered by TMDB. `genre`, `year` and `country` are places in Home's menus.
+pub fn tmdb_list(show: bool, list: u64, genre: u64, year: u64, country: u64, page: u64, today: str, key: str) -> str {
+    let day = if show { "first_air_date" } else { "primary_release_date" }
+    let q = "page=$page&include_adult=false"
+    if list == 1 { q = "$q&sort_by=$day.desc&vote_count.gte=10" }
+    else if list == 2 { q = "$q&sort_by=vote_average.desc&vote_count.gte=1000" }
+    else { q = "$q&sort_by=popularity.desc&vote_count.gte=20" }
+    let g = if show { TMDB_GENRES[genre].1 } else { TMDB_GENRES[genre].0 }
+    if g.len() > 0 { q = "$q&$g" }
+    if country > 0 { q = "$q&with_origin_country=${LANDS[country]}" }
+    if year > 0 && year < 6 { q = "$q&$day.gte=${2030 - year * 10}-01-01" }
+    if year > 1 { q = "$q&$day.lte=${if year < 6 { 2039 - year * 10 } else { 1979 }}-12-31" } else if list == 1 || year == 1 { q = "$q&$day.lte=$today" }
+    tmdb_link(if show { "discover/tv" } else { "discover/movie" }, q, key)
+}
+
+fn tmdb_item(c: std.json.Cursor, kind: str) -> Item {
+    let show = kind == "series"
+    let date = text_of(c, if show { "first_air_date" } else { "release_date" })
+    let poster = text_of(c, "poster_path")
+    let n = text_of(c, "id")
+    Item {
+        id: "tmdb:$n", kind: kind.clone(), name: text_of(c, if show { "name" } else { "title" }), year: if date.len() >= 4 { "${date[0..4]}" } else { "" }
+        poster: if poster.len() > 0 { "https://image.tmdb.org/t/p/w342$poster" } else { "" }, about: one_line(text_of(c, "overview")), rating: "", runtime: "", genres: "", video: "", country: "", tmdb: n, age: "", pic: 0
+    }
+}
+
+fn add_word(list: str, word: str) -> str { if word.len() == 0 || list.contains(word) { list.clone() } else if list.len() == 0 { word.clone() } else { "$list, $word" } }
+
+/// A page of titles. `genre` is the one asked for: TMDB doesn't always name it in the answer.
+pub fn read_tmdb_list(text: [u8], kind: str, genre: str) -> Vec<Item> {
+    let out: Vec<Item> = []
+    if cursor(text, "results") is .Some(list) {
+        let walk = list
+        try {
+            while walk.next_elem()? is .Some(c) {
+                let it = tmdb_item(c, kind)
+                if c.opt_field("genre_ids")? is .Some(ids) {
+                    let each = ids
+                    while each.next_elem()? is .Some(g) { let n = std.text.from_utf8_slice(g.raw()?) ?? ""; for x in GENRE_NAMES { if x.0 == n.trim() { it.genres = add_word(it.genres, x.1) } } }
+                }
+                it.genres = add_word(it.genres, genre)
+                if it.name.len() > 0 { out.push(move it) }
+            }
+        } catch { std.json.Bad { .. } => {} }
+    }
+    out
+}
+
+/// A film's or show's own page: the title, with IMDb's number when it has one, and the numbers of its seasons.
+pub fn read_tmdb_title(text: [u8], kind: str) -> Option<(Item, Vec<i64>)> {
+    let c = std.json.Cursor.new(text)
+    let it = tmdb_item(c, kind)
+    if it.tmdb.len() == 0 || it.name.len() == 0 { return .None }
+    let seasons: Vec<i64> = []
+    try {
+        let imdb = text_of(c, "imdb_id")
+        if c.opt_field("external_ids")? is .Some(x) { if imdb.len() == 0 { imdb = text_of(x, "imdb_id") } }
+        if imdb.starts_with("tt") { it.id = imdb }
+        let mins = text_of(c, "runtime")
+        if mins.len() > 0 && mins != "0" { it.runtime = "$mins min" }
+        if c.opt_field("genres")? is .Some(list) { let walk = list; while walk.next_elem()? is .Some(g) { let n = text_of(g, "id"); for x in GENRE_NAMES { if x.0 == n { it.genres = add_word(it.genres, x.1) } } } }
+        if c.opt_field("production_countries")? is .Some(list) { let walk = list; while walk.next_elem()? is .Some(g) { it.country = add_word(it.country, text_of(g, "name")) } }
+        for code in texts_of(c, "origin_country") { for i in 2..LANDS.len() { if LANDS[i] == code { it.country = add_word(it.country, COUNTRIES[i]) } } }
+        if c.opt_field(if kind == "series" { "content_ratings" } else { "release_dates" })? is .Some(f) { it.age = read_age(f.raw()?) }
+        if c.opt_field("seasons")? is .Some(list) { let walk = list; while walk.next_elem()? is .Some(g) { let n = g.opt_i64("season_number")? ?? 0; if n > 0 { seasons.push(n) } } }
+    } catch { std.json.Bad { .. } => {} }
+    .Some((move it, move seasons))
+}
+
+/// The episodes in an answer that holds up to twenty seasons. Their names are built the way stream plugins expect: tt1234567:season:episode.
+pub fn read_tmdb_seasons(text: [u8], id: str) -> Vec<Episode> {
+    let out: Vec<Episode> = []
+    try {
+        let c = std.json.Cursor.new(text)
+        while c.next_field()? is .Some(f) {
+            if !f.key_str()?.starts_with("season/") { continue }
+            if f.value.opt_field("episodes")? is .Some(list) {
+                let walk = list
+                while walk.next_elem()? is .Some(e) {
+                    let season = e.opt_i64("season_number")? ?? 0
+                    let number = e.opt_i64("episode_number")? ?? 0
+                    out.push(Episode { id: "$id:$season:$number", name: text_of(e, "name"), season, number, date: text_of(e, "air_date") })
+                }
+            }
+        }
+    } catch { std.json.Bad { .. } => {} }
+    out
+}
+
+/// TMDB's number for the show that IMDb's number stands for.
+pub fn read_tmdb_find(text: [u8]) -> str {
+    if cursor(text, "tv_results") is .Some(list) { let walk = list; try { if walk.next_elem()? is .Some(c) { return text_of(c, "id") } } catch { std.json.Bad { .. } => {} } }
+    ""
+}
+
+/// TMDB's short key: 32 letters and digits.
+pub fn looks_like_key(key: str) -> bool {
+    if key.len() != 32 { return false }
+    for c in std.bytes.of_str(key) { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+    true
+}
+
+test "TMDB's answers become ordinary titles and episodes" {
+    assert date_of(0) == "1970-01-01" && date_of(1798070400) == "2026-12-24" && date_of(1709164800) == "2024-02-29"
+    let page = read_tmdb_list(std.bytes.of_str("{\"page\":1,\"results\":[{\"id\":5,\"title\":\"A\",\"release_date\":\"2024-02-27\",\"poster_path\":\"/p.jpg\",\"genre_ids\":[878,12]},{\"id\":6,\"title\":\"\"}]}"), "movie", "Sport")
+    assert page.len() == 1 && page[0].id == "tmdb:5" && page[0].year == "2024" && page[0].genres == "Sci-Fi, Adventure, Sport" && page[0].poster == "https://image.tmdb.org/t/p/w342/p.jpg"
+    let show = "{\"id\":9,\"name\":\"S\",\"first_air_date\":\"2008-01-20\",\"origin_country\":[\"US\"],\"external_ids\":{\"imdb_id\":\"tt77\"},\"content_ratings\":{\"results\":[{\"iso_3166_1\":\"US\",\"rating\":\"TV-MA\"}]},\"seasons\":[{\"season_number\":0},{\"season_number\":1}]}"
+    if read_tmdb_title(std.bytes.of_str(show), "series") is .Some(d) { assert d.0.id == "tt77" && d.0.age == "TV-MA" && d.0.country == "United States" && d.1.len() == 1 && d.1[0] == 1 } else { assert false }
+    let eps = read_tmdb_seasons(std.bytes.of_str("{\"id\":9,\"season/1\":{\"episodes\":[{\"season_number\":1,\"episode_number\":2,\"name\":\"Two\",\"air_date\":\"2008-01-27\"}]}}"), "tt77")
+    assert eps.len() == 1 && eps[0].id == "tt77:1:2" && eps[0].name == "Two"
+    assert read_tmdb_find(std.bytes.of_str("{\"tv_results\":[{\"id\":1396}]}")) == "1396"
+    assert looks_like_key("0123456789abcdef0123456789abcdef") && !looks_like_key("hello")
+    let link = tmdb_list(true, 1, 0, 2, 0, 3, "2026-12-24", "K")
+    assert link.contains("discover/tv?page=3") && link.contains("first_air_date.gte=2010-01-01") && link.contains("first_air_date.lte=2019-12-31")
+}
+
+test "TMDB steps in for Cinemeta, and only with a key" {
+    let s = App.new()
+    let main = waiting_plugin("https://main.example", "Main", false)
+    main.catalogs.push(Catalog { kind: "movie", id: "top", name: "Popular", extras: [] })
+    main.state = .Working
+    s.plugins.push(main.clone())
+    assert !s.on_tmdb() && s.lists().len() == 1
+    s.fall_back()
+    assert !s.on_tmdb()
+    s.tmdb_key = "k"
+    s.fall_back()
+    assert s.on_tmdb() && s.lists().len() == 3 && s.choices(1)[2] == "Featured"
+    // The same film from another plugin is shown once.
+    let a = no_item(); a.id = "tt5"; a.name = "A"; a.kind = "movie"
+    let b = no_item(); b.id = "tmdb:5"; b.tmdb = "5"; b.name = "A"; b.kind = "movie"
+    let _ = s.add_items([a.clone(), b.clone()])
+    assert s.shown().len() == 2
+    let full = a.clone()
+    s.got_fill("tmdb:5", .Some(full.clone()))
+    assert s.shown().len() == 1
+    s.plugins[0].state = .Working
+    s.main_answered()
+    assert !s.on_tmdb()
+}

@@ -1,0 +1,2239 @@
+/// What every screen looks like, and what each click means.
+namespace flickmoth
+
+pub const SIDE: f32 = 184.0
+pub const BAR: f32 = 52.0
+pub const PANEL: f32 = 300.0
+pub const PIC_W: u64 = 300
+pub const PIC_H: u64 = 450
+pub const BUILT_IN: u64 = 3
+pub const MOST_ITEMS: u64 = 200     // Blood keeps at most 255 pictures at once
+
+const LANGS: [(str, str, str); 30] = [
+    ("eng", "en", "English"), ("hin", "hi", "Hindi"), ("spa", "es", "Spanish"), ("fre", "fr", "French"),
+    ("ger", "de", "German"), ("ita", "it", "Italian"), ("por", "pt", "Portuguese"), ("rus", "ru", "Russian"),
+    ("jpn", "ja", "Japanese"), ("kor", "ko", "Korean"), ("chi", "zh", "Chinese"), ("ara", "ar", "Arabic"),
+    ("tam", "ta", "Tamil"), ("tel", "te", "Telugu"), ("tur", "tr", "Turkish"), ("pol", "pl", "Polish"),
+    ("dut", "nl", "Dutch"), ("dan", "da", "Danish"),
+    ("swe", "sv", "Swedish"), ("nor", "no", "Norwegian"), ("fin", "fi", "Finnish"), ("cze", "cs", "Czech"),
+    ("hun", "hu", "Hungarian"), ("rum", "ro", "Romanian"), ("gre", "el", "Greek"), ("heb", "he", "Hebrew"),
+    ("tha", "th", "Thai"), ("vie", "vi", "Vietnamese"), ("ind", "id", "Indonesian"), ("ukr", "uk", "Ukrainian")
+]
+const ALIASES: [(str, str); 10] = [("nb", "nor"), ("nob", "nor"), ("ces", "cze"), ("ron", "rum"), ("ell", "gre"), ("fra", "fre"), ("deu", "ger"), ("zho", "chi"), ("nld", "dut"), ("pob", "por")]
+
+fn ascii_lower(a: str) -> str {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(a) { out.push(if c >= 'A' && c <= 'Z' { (c + 32) } else { c }) }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// A common language code in one short form, so en and eng match.
+pub fn lang_key(code: str) -> str {
+    // "en-US" and "pt_BR" are still English and Portuguese.
+    let c = ascii_lower(code.trim().replace("_", "-").split("-")[0])
+    for row in LANGS { if c == row.0 || c == row.1 { return row.0.clone() } }
+    for a in ALIASES { if c == a.0 { return a.1.clone() } }
+    c
+}
+
+pub fn lang_name(code: str) -> str {
+    let c = lang_key(code)
+    if c.len() == 0 { return "Unknown" }
+    for row in LANGS { if c == row.0 { return row.2.clone() } }
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(c) { out.push(if b >= 'a' && b <= 'z' { (b - 32) } else { b }) }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// Owner first, then languages in the film, then languages only plugins offer.
+pub fn lang_options(owner: str, film: Vec<str>, plugins: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let o = lang_key(owner)
+    out.push(if o.len() > 0 { o } else { "eng" })
+    for c in film { let k = lang_key(c); if !has(out, k) { out.push(k) } }
+    for c in plugins { let k = lang_key(c); if !has(out, k) { out.push(k) } }
+    out
+}
+
+pub struct Settings { lang: str, subs: bool, size: u64, height: u64, sound: str, volume: u64, auto_next: bool, shows: bool, sharp: u64, tmdb: bool, theme: u64 }
+pub fn fresh_settings() -> Settings { Settings { lang: "eng", subs: true, size: 100, height: 0, sound: "", volume: 100, auto_next: true, shows: false, sharp: 0, tmdb: false, theme: 0 } }
+
+fn parse_num(v: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(v)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// Reads "name=value" lines; a missing or broken value keeps its default.
+pub fn read_settings(text: str) -> Settings {
+    let st = fresh_settings()
+    for line in text.split("\n") {
+        let l = line.trim()
+        if l.len() == 0 { continue }
+        let k = ""
+        let v = ""
+        try {
+            let kv = l.split_once("=")?
+            k = kv.before.trim().clone()
+            v = kv.after.trim().clone()
+        } catch { std.NotFound { .. } => { continue } }
+        if k == "subtitle_language" {
+            if v.len() > 0 && v.len() <= 8 { st.lang = lang_key(v) }
+        } else if k == "subtitles" {
+            if v == "on" { st.subs = true } else if v == "off" { st.subs = false }
+        } else if k == "size" {
+            if parse_num(v) is .Some(n) && n >= 50 && n <= 250 && n % 10 == 0 { st.size = n }
+        } else if k == "height" {
+            if parse_num(v) is .Some(n) && n <= 50 && n % 5 == 0 { st.height = n }
+        } else if k == "sound_language" {
+            if v.len() == 0 { st.sound = "" } else if v.len() <= 8 { st.sound = lang_key(v) }
+        } else if k == "next_episode" {
+            if v == "off" { st.auto_next = false }
+        } else if k == "stream_filter" {
+            if parse_num(v) is .Some(n) && n <= 3 { st.sharp = n }
+        } else if k == "film_information" {
+            if v == "tmdb" { st.tmdb = true }
+        } else if k == "theme" {
+            for i in 0..THEMES.len() { if THEMES[i].0 == v { st.theme = i } }
+        } else if k == "home" {
+            if v == "shows" { st.shows = true }
+        } else if k == "volume" {
+            if parse_num(v) is .Some(n) && n <= 200 { st.volume = n }
+        }
+    }
+    st
+}
+
+pub struct Seen { id: str, kind: str, name: str, poster: str, episode: str, episode_name: str, at: f64, length: f64, done: bool, when: u64, hidden: bool }
+pub struct PicRef { id: str, im: ui.ImageId }
+
+fn clean_field(a: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(a) { out.push(if b == '\t' || b == '\n' || b == '\r' { ' ' } else { b }) }
+    std.text.from_utf8(out) ?? ""
+}
+
+fn whole(a: str) -> u64 { let n: u64 = 0; for c in std.bytes.of_str(a) { if c >= '0' && c <= '9' { n = n * 10 + (c - '0').to_u64() } }; n }
+
+fn num_f64(a: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(a)?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn history_line(s: Seen) -> str {
+    "${clean_field(s.id)}\t${clean_field(s.kind)}\t${clean_field(s.name)}\t${clean_field(s.poster)}\t${clean_field(s.episode)}\t${clean_field(s.episode_name)}\t${s.at}\t${s.length}\t${if s.done { "1" } else { "0" }}\t${s.when}\t${if s.hidden { "1" } else { "0" }}\n"
+}
+
+pub fn read_history(text: str) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    for line in text.split("\n") {
+        if line.len() == 0 || out.len() >= 200 { continue }
+        let p = line.split("\t")
+        if p.len() != 9 && p.len() != 11 { continue }     // 9 before there was a History page
+        if p[8] != "0" && p[8] != "1" { continue }
+        let at = num_f64(p[6])
+        let length = num_f64(p[7])
+        if at is .None || length is .None { continue }
+        let a = at ?? 0.0
+        let l = length ?? 0.0
+        out.push(Seen { id: p[0].clone(), kind: p[1].clone(), name: p[2].clone(), poster: p[3].clone(), episode: p[4].clone(), episode_name: p[5].clone(), at: a, length: l, done: p[8] == "1", when: if p.len() == 11 { whole(p[9]) } else { 0 }, hidden: p.len() == 11 && p[10] == "1" })
+    }
+    out
+}
+
+/// Past 95%, or in the last 60 seconds of a film shorter than 20 minutes.
+pub fn finished(at: f64, length: f64) -> bool {
+    if length <= 0.0 || at <= 0.0 { return false }
+    if at >= length * 0.95 { return true }
+    length < 1200.0 && length > 60.0 && at >= length - 60.0
+}
+
+pub fn next_episode(episodes: Vec<Episode>, current: str) -> Option<Episode> {
+    for i in 0..episodes.len() {
+        if episodes[i].id == current {
+            if i + 1 < episodes.len() { return .Some(episodes[i + 1].clone()) }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn list_line(it: Item) -> str {
+    "${clean_field(it.id)}\t${clean_field(it.kind)}\t${clean_field(it.name)}\t${clean_field(it.year)}\t${clean_field(it.poster)}\t${clean_field(it.about)}\t${clean_field(it.rating)}\t${clean_field(it.runtime)}\t${clean_field(it.genres)}\t${clean_field(it.video)}\n"
+}
+
+pub fn read_list(text: str) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for line in text.split("\n") {
+        if line.len() == 0 || out.len() >= 200 { continue }
+        let p = line.split("\t")
+        if p.len() != 10 || p[0].len() == 0 || p[2].len() == 0 { continue }
+        out.push(Item { id: p[0].clone(), kind: p[1].clone(), name: p[2].clone(), year: p[3].clone(), poster: p[4].clone(), about: p[5].clone(), rating: p[6].clone(), runtime: p[7].clone(), genres: p[8].clone(), video: p[9].clone(), country: "", tmdb: "", age: "", pic: 0 })
+    }
+    out
+}
+
+pub fn read_watched(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let l = line.trim()
+        if l.len() > 0 && !has(out, l) && out.len() < 5000 { out.push(l.clone()) }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Panel { None, Subs, Sound }
+
+@derive(Copy, Eq)
+pub enum Page { Home, Files, MyList, History, Stats, Settings, Plugins, Details, Player }
+pub struct Track { id: i64, sound: bool, lang: str, title: str, plugin: bool, on: bool }
+
+pub enum Msg {
+    Go(Page), Kind(u64), List(u64), Query(str), More, Retry
+    Show(u64), Back, Season(i64), Episode(u64), Play(u64)
+    Link(str), Add, Remove(u64), Setup
+    Open, Pause, Skip(f64), Jump(f64), Volume(f64), Mute, Subtitles, Full
+    Panel(Panel), Escape, SubsOff, PickLang(str), PickSub(i64), PickPluginSub(u64), PickSound(i64), Delay(i64), Size(i64), Height(i64), MoreLangs
+    Menu(u64), Pick(u64), NoFilter
+    Resume(str), RemoveSeen(str), HideSeen(str), AskClear(bool), ClearSeen, SubsOn(bool), AutoNext(bool), HomeOn(bool), Sharp(u64), MoreStreams
+    Shop(bool), Give(u64), Find(str), AddFrom(u64), Site(str), Switch(u64), Accept(bool), FromWeb(str), Info(bool), KeyText(str), AddKey, DropKey, KeySite, Theme(u64), Period(u64), StartAgain, ToggleSave, ShowMy(u64), NextEp
+}
+
+/// What a download is for. `gen` drops answers that arrive after you moved on.
+/// `main` marks questions to Cinemeta, which TMDB can answer instead.
+pub enum Want { List { gen: u64, main: bool }, Details { gen: u64, main: bool }, Tmdb { gen: u64 }, TmdbFind { gen: u64 }, TmdbTitle { gen: u64 }, TmdbSeasons { id: str }, Fill { id: str }, Key, Streams { gen: u64, plugin: str }, Subs { gen: u64, plugin: str }, Plugin { base: str }, Pic { gen: u64, at: u64 }, SeenPic { id: str }, MyPic { gen: u64, at: u64 }, OpenPic { id: str }, Age { id: str }, Logo, Shop { community: bool } }
+pub struct Request { want: Want, url: str }
+
+pub struct App {
+    page: Page
+    w: f32
+    tracks: Vec<Track>
+    track_count: u64
+    panel: Panel
+    settings: Settings
+    delay: i64
+    view_lang: str
+    more_langs: bool
+    sub_set: Option<i64>
+    aid_set: Option<str>
+    plugin_subs: Vec<Subtitle>
+    add_sub: Option<u64>
+    auto_done: bool
+    tune: bool
+    refresh_tracks: bool
+    refresh_at: u64
+    tracks_applied: bool
+    settings_dirty: bool
+    settings_at: u64
+    seen: Vec<Seen>
+    now: u64             // seconds, in local time
+    ask_clear: bool
+    diary: Vec<Viewing>
+    diary_ns: u64        // watched, but less than a second
+    diary_dirty: bool
+    period: u64          // of the Stats page
+    backup: bool         // Cinemeta isn't answering, so TMDB fills in
+    key_text: str
+    key_try: str
+    key_note: str
+    key_ask: bool
+    key_dirty: bool
+    seasons_left: u64
+    tmdb_key: str        // private: never shown, logged or saved with the code
+    ages: Vec<(str, str)>
+    ages_waiting: u64
+    ages_dirty: bool
+    more_streams: bool
+    browsing: bool       // the Plugins page shows Stremio's plugins instead of yours
+    shop: Vec<Plugin>
+    shop_left: u64
+    shop_failed: bool
+    find: str
+    give: u64
+    asked: bool          // the link came from a website, so ask before adding
+    offer: Option<Plugin>
+    logo: ui.ImageId
+    watched: Vec<str>
+    my_list: Vec<Item>
+    seen_pics: Vec<PicRef>
+    my_pics: Vec<ui.ImageId>
+    history_dirty: bool
+    watched_dirty: bool
+    list_dirty: bool
+    cont_dirty: bool
+    my_dirty: bool
+    my_gen: u64
+    home_reload: bool
+    menu: u64            // which menu is open, 0 for none
+    picks: Vec<u64>      // what is picked in each menu, 0 for any
+    got: u64             // titles received for this list, before filtering
+    rated: u64
+    rated_to: u64
+    back_to: Page
+    open_pic: PicRef
+    open_episode: bool
+    play_id: str
+    play_kind: str
+    play_name: str
+    play_poster: str
+    play_episode: str
+    play_episode_name: str
+    play_plugin: str
+    play_stream_name: str
+    play_file: str
+    start_at: f64
+    next_wait: bool
+    eof_done: bool
+    recording: bool
+    save_place: bool
+    plugins: Vec<Plugin>
+    kind: u64
+    list: u64
+    query: str
+    search_at: u64
+    items: Vec<Item>
+    pics: Vec<ui.ImageId>
+    list_gen: u64
+    list_waiting: u64
+    list_failed: bool
+    list_end: bool
+    open: Item
+    episodes: Vec<Episode>
+    season: i64
+    episode: str
+    episode_name: str
+    streams: Vec<Stream>
+    open_gen: u64
+    details_waiting: bool
+    streams_waiting: u64
+    streams_asked: u64
+    link: str
+    link_note: str
+    link_busy: bool
+    setup_page: str
+    removing: Option<u64>
+    changed: bool
+    todo: Vec<Request>
+    play: Option<u64>
+    browse: str
+    note: str
+    title: str
+    film_path: str
+    from: Page
+    at: f64
+    length: f64
+    showing: bool
+    waiting: bool
+    paused: bool
+    bar: bool
+    stop: bool
+    pick: bool
+    pause: bool
+    subs: bool
+    skip: f64
+    loud: f64
+    mute: bool
+    volume: f64
+    jump: Option<f64>
+}
+
+fn no_item() -> Item { Item { id: "", kind: "", name: "", year: "", poster: "", about: "", rating: "", runtime: "", genres: "", video: "", country: "", tmdb: "", age: "", pic: 0 } }
+
+pub fn App.new() -> App {
+    App {
+        page: .Home, w: 1152.0, tracks: [], track_count: 999999999, panel: .None, settings: fresh_settings(), delay: 0, view_lang: "eng", more_langs: false, sub_set: .None, aid_set: .None, plugin_subs: [], add_sub: .None, auto_done: false, tune: false, refresh_tracks: false, refresh_at: 0, tracks_applied: false, settings_dirty: false, settings_at: 0, seen: [], watched: [], my_list: [], seen_pics: [], my_pics: [], history_dirty: false, watched_dirty: false, list_dirty: false, cont_dirty: false, my_dirty: false, my_gen: 0, home_reload: false, now: 0, ask_clear: false, diary: [], diary_ns: 0, diary_dirty: false, period: 0, tmdb_key: "", backup: false, key_text: "", key_try: "", key_note: "", key_ask: false, key_dirty: false, seasons_left: 0, ages: [], ages_waiting: 0, ages_dirty: false, more_streams: false, browsing: false, shop: [], shop_left: 0, shop_failed: false, find: "", give: 0, asked: false, offer: .None, logo: ui.ImageId.none(), menu: 0, picks: [0, 0, 0, 0, 0, 0, 0, 0], got: 0, rated: 0, rated_to: 0, back_to: .Home, open_pic: PicRef { id: "", im: ui.ImageId.none() }, open_episode: false, play_id: "", play_kind: "", play_name: "", play_poster: "", play_episode: "", play_episode_name: "", play_plugin: "", play_stream_name: "", play_file: "", start_at: 0.0, next_wait: false, eof_done: true, recording: false, save_place: false, plugins: [], kind: 0, list: 0, query: "", search_at: 0, items: [], pics: [], list_gen: 0, list_waiting: 0, list_failed: false, list_end: false
+        open: no_item(), episodes: [], season: 1, episode: "", episode_name: "", streams: [], open_gen: 0, details_waiting: false, streams_waiting: 0, streams_asked: 0
+        link: "", link_note: "", link_busy: false, setup_page: "", removing: .None, changed: false, todo: [], play: .None, browse: "", note: ""
+        title: "", film_path: "", from: .Home, at: 0.0, length: 0.0, showing: false, waiting: false, paused: false, bar: true, stop: false, pick: false, pause: false, subs: false, skip: 0.0, loud: 0.0, mute: false, volume: 100.0, jump: .None
+    }
+}
+
+// The menus on Home, in the order they stand.
+const LISTS: u64 = 1
+const GENRE: u64 = 2
+const RATING: u64 = 3
+const AGE: u64 = 4
+const YEAR: u64 = 5
+const COUNTRY: u64 = 6
+const SORT: u64 = 7
+// And two on Settings.
+const SUB_LANG: u64 = 8
+const SOUND_LANG: u64 = 9
+const MENUS: [str; 8] = ["", "List", "Genre", "Rating", "Age", "Year", "Country", "Sort"]
+const GENRES: [str; 20] = ["Any genre", "Action", "Adventure", "Animation", "Biography", "Comedy", "Crime", "Documentary", "Drama", "Family", "Fantasy", "History", "Horror", "Mystery", "Romance", "Sci-Fi", "Sport", "Thriller", "War", "Western"]
+const RATINGS: [str; 5] = ["Any rating", "6+", "7+", "8+", "9+"]
+const AGES: [str; 5] = ["Any age", "All ages (U, G)", "Family (UA, PG)", "Teens (13+)", "Adults (A, R)"]
+const YEARS: [str; 7] = ["Any year", "2020s", "2010s", "2000s", "1990s", "1980s", "Before 1980"]
+const COUNTRIES: [str; 27] = ["Any country", "All of Europe", "Argentina", "Australia", "Belgium", "Brazil", "Canada", "China", "Denmark", "Finland", "France", "Germany", "Hong Kong", "India", "Iran", "Italy", "Japan", "Mexico", "Netherlands", "Norway", "Poland", "Russia", "South Korea", "Spain", "Sweden", "United Kingdom", "United States"]
+const EUROPE: [str; 29] = ["France", "Germany", "Italy", "Spain", "Portugal", "United Kingdom", "Ireland", "Belgium", "Netherlands", "Luxembourg", "Switzerland", "Austria", "Denmark", "Sweden", "Norway", "Finland", "Iceland", "Poland", "Czech", "Slovakia", "Hungary", "Romania", "Bulgaria", "Greece", "Serbia", "Croatia", "Ukraine", "Estonia", "Lithuania"]
+const SORTS: [str; 3] = ["List order", "Best rated", "Newest"]
+const FEW: u64 = 30              // streams shown before "Show more"
+const DEEP: u64 = 1000            // how far down a list a filter looks by itself
+const GIVES: [(str, str); 4] = [("", "All"), ("lists", "Lists"), ("stream", "Streams"), ("subtitles", "Subtitles")]
+const KINDS: [(str, str); 2] = [("movie", "Movies"), ("series", "Shows")]
+pub fn App.kind_id(s: App) -> str { KINDS[s.kind].0 }
+
+pub fn App.sub_langs(s: App) -> Vec<str> {
+    let film: Vec<str> = []
+    for t in s.tracks { if !t.sound { film.push(lang_key(t.lang)) } }
+    let plugins: Vec<str> = []
+    for p in s.plugin_subs { plugins.push(lang_key(p.lang)) }
+    lang_options(s.settings.lang, film, plugins)
+}
+
+/// Turns the track-list text from the player into tracks the panels can show.
+pub fn parse_tracks(text: str) -> Vec<Track> {
+    let out: Vec<Track> = []
+    for line in text.split("\n") {
+        if line.trim().len() == 0 { continue }
+        let p = line.split("\t")
+        if p.len() < 6 { continue }
+        let kind = p[0].trim()
+        if kind != "audio" && kind != "sub" { continue }
+        let id: i64 = try { std.num.parse_i64(p[1].trim())? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        out.push(Track { id, sound: kind == "audio", lang: p[2].trim().clone(), title: p[3].trim().clone(), plugin: p[4].trim() == "1", on: p[5].trim() == "1" })
+    }
+    out
+}
+
+/// Every list the plugins offer for movies (or shows), as (plugin, catalog).
+pub fn App.lists(s: App) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if s.on_tmdb() { for c in 0..TMDB_LISTS.len() { out.push((0, c)) } }
+    for p in 0..s.plugins.len() { if s.plugins[p].off || (p == 0 && s.on_tmdb()) { continue }; for c in 0..s.plugins[p].catalogs.len() { let g = s.plugins[p].catalogs[c]; if g.kind == s.kind_id() && g.browsable() && out.len() < 27 { out.push((p, c)) } } }
+    out
+}
+
+/// The choices in one of Home's menus.
+pub fn App.choices(s: App, menu: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if menu == LISTS { for l in s.lists() { out.push(if l.0 == 0 && s.on_tmdb() { TMDB_LISTS[l.1].clone() } else { s.plugins[l.0].catalogs[l.1].name.clone() }) } }
+    if menu == GENRE { for x in GENRES { out.push(x.clone()) } }
+    if menu == RATING { for x in RATINGS { out.push(x.clone()) } }
+    if menu == AGE { for x in AGES { out.push(x.clone()) } }
+    if menu == YEAR { for x in YEARS { out.push(x.clone()) } }
+    if menu == COUNTRY { for x in COUNTRIES { out.push(x.clone()) } }
+    if menu == SOUND_LANG { out.push("As it comes") }
+    if menu == SUB_LANG || menu == SOUND_LANG { for l in LANGS { out.push(l.2.clone()) } }
+    if menu == SORT { for x in SORTS { out.push(x.clone()) } }
+    out
+}
+
+pub fn App.filtering(s: App) -> bool { for i in GENRE..SORT { if s.picks[i] > 0 { return true } }; false }
+
+/// Whether a filter has left too few titles to fill the screen, with more of the list still to look through.
+pub fn App.wants_more(s: App) -> bool {
+    s.page is .Home && s.filtering() && s.list_waiting == 0 && ((s.picks[AGE] == 0 && !s.on_tmdb()) || s.ages_waiting == 0) && s.search_at == 0 && !s.list_end && !s.list_failed && s.got < DEEP && s.items.len() < MOST_ITEMS && s.shown().len() < 15
+}
+
+fn year_of(it: Item) -> u64 { let n: u64 = 0; let i: u64 = 0; for c in std.bytes.of_str(it.year) { if i < 4 && c >= '0' && c <= '9' { n = n * 10 + (c - '0').to_u64() }; i += 1 }; n }
+
+/// Genre, year and country. Rating is left to `shown`, because ratings can arrive after the titles.
+fn App.fits(s: App, it: Item) -> bool {
+    // Some plugins write "Science Fiction".
+    if s.picks[GENRE] > 0 { let g = GENRES[s.picks[GENRE]]; if !it.genres.contains(if g == "Sci-Fi" { "Sci" } else { g }) { return false } }
+    let y = s.picks[YEAR]
+    if y > 0 {
+        let made = year_of(it)
+        let from = 2030 - y * 10
+        if made == 0 || made >= from + 10 || (y < 6 && made < from) { return false }
+    }
+    let c = s.picks[COUNTRY]
+    // TMDB tells the country a moment later; its lists were already asked for the right one.
+    if it.country.len() == 0 && it.id.starts_with("tmdb:") { return true }
+    if c == 1 { for x in EUROPE { if it.country.contains(x) { return true } }; return false }
+    c == 0 || it.country.contains(COUNTRIES[c])
+}
+
+fn tenfold(rating: str) -> u64 { let n: u64 = 0; let tenth = false; for c in std.bytes.of_str(rating) { if c >= '0' && c <= '9' { n = n * 10 + (c - '0').to_u64() } else { tenth = true } }; if tenth { n } else { n * 10 } }
+
+/// Which titles to show, in order.
+pub fn App.shown(s: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let marks: Vec<u64> = []
+    let least = if s.picks[RATING] > 0 { (s.picks[RATING] + 5) * 10 } else { 0 }
+    for i in 0..s.items.len() {
+        if s.items[i].id.len() == 0 { continue }
+        let r = tenfold(s.items[i].rating)
+        if r < least || (s.picks[AGE] > 0 && age_band(s.items[i].age) != s.picks[AGE]) { continue }
+        let mark = if s.picks[SORT] == 1 { r } else if s.picks[SORT] == 2 { year_of(s.items[i]) } else { 0 }
+        let at = out.len()
+        while at > 0 && marks[at - 1] < mark { at -= 1 }
+        try { out.insert(at, i)?; marks.insert(at, mark)? } catch { std.NotFound { .. } => {} }
+    }
+    out
+}
+
+/// Asks for the current list, or for search results from every plugin that can search.
+pub fn App.load_list(mut s: App, more: bool) {
+    if !more { s.list_gen += 1; s.items = []; s.got = 0; s.rated_to = 0; s.list_end = false; s.list_waiting = 0 }
+    s.list_failed = false
+    s.search_at = 0
+    let q = s.query.trim().clone()
+    let links: Vec<(str, bool)> = []
+    let tmdb = s.on_tmdb()
+    let ours = ""
+    if q.len() > 0 {
+        if tmdb { ours = tmdb_link(if s.kind == 1 { "search/tv" } else { "search/movie" }, "query=${escape(q)}", s.tmdb_key) }
+        for i in 0..s.plugins.len() {
+            let p = s.plugins[i]
+            if p.off || (i == 0 && tmdb) { continue }
+            for c in p.catalogs { if c.kind == s.kind_id() && c.takes("search") { links.push((c.link(p.base, q, "", 0), i == 0)) } }
+        }
+        s.list_end = true
+    } else {
+        let lists = s.lists()
+        if s.list < lists.len() {
+            let (p, c) = lists[s.list]
+            if p == 0 && tmdb {
+                ours = tmdb_list(s.kind == 1, c, s.picks[GENRE], s.picks[YEAR], s.picks[COUNTRY], (if more { s.got } else { 0 }) / 20 + 1, date_of(s.now), s.tmdb_key)
+            } else {
+                let cat = s.plugins[p].catalogs[c]
+                if !cat.takes("skip") { s.list_end = true }
+                links.push((cat.link(s.plugins[p].base, "", if s.picks[GENRE] > 0 { GENRES[s.picks[GENRE]] } else { "" }, if more { s.got } else { 0 }), p == 0))
+            }
+        }
+    }
+    if ours.len() > 0 { s.list_waiting += 1; s.todo.push(Request { want: .Tmdb { gen: s.list_gen }, url: ours }) }
+    for l in links { s.list_waiting += 1; s.todo.push(Request { want: .List { gen: s.list_gen, main: l.1 }, url: l.0.clone() }) }
+    if s.list_waiting == 0 && s.lists().len() == 0 && s.plugins.len() > 0 { if s.plugins[0].state == .Checking { s.list_waiting = 1 } else { s.list_failed = true } }
+}
+
+/// Whether lists, search and film pages come from TMDB: chosen in Settings, or because Cinemeta isn't answering.
+pub fn App.on_tmdb(s: App) -> bool { s.tmdb_key.len() > 0 && (s.settings.tmdb || s.backup) }
+
+pub fn App.fall_back(mut s: App) {
+    s.backup = s.tmdb_key.len() > 0
+    if s.plugins.len() > 0 { s.plugins[0].state = .Down }
+}
+
+/// Cinemeta has said whether it works, at the start or when asked again.
+pub fn App.main_answered(mut s: App) {
+    s.backup = s.plugins[0].state != .Working && s.tmdb_key.len() > 0
+    if s.settings.tmdb && s.tmdb_key.len() > 0 { return }
+    if s.page is .Home { s.load_list(false) } else { s.home_reload = true }
+}
+
+/// Asks TMDB for the open title's page.
+pub fn App.ask_tmdb(mut s: App) {
+    s.details_waiting = true
+    let show = s.open.kind == "series"
+    let n = if s.open.id.starts_with("tmdb:") { "${s.open.id[5..s.open.id.len()]}" } else if s.open.tmdb.len() > 0 || show { s.open.tmdb.clone() } else { s.open.id.clone() }
+    if n.len() == 0 { s.todo.push(Request { want: .TmdbFind { gen: s.open_gen }, url: tmdb_link("find/${escape(s.open.id)}", "external_source=imdb_id", s.tmdb_key) }) } else { s.ask_tmdb_title(n) }
+}
+
+pub fn App.ask_tmdb_title(mut s: App, n: str) {
+    s.todo.push(Request { want: .TmdbTitle { gen: s.open_gen }, url: title_link(s.open.kind == "series", n, s.tmdb_key) })
+}
+
+fn title_link(show: bool, n: str, key: str) -> str {
+    if show { tmdb_link("tv/${escape(n)}", "append_to_response=external_ids,content_ratings", key) } else { tmdb_link("movie/${escape(n)}", "append_to_response=release_dates", key) }
+}
+
+/// TMDB's page for the open title. Streams of a title known only by TMDB's number have waited for this.
+pub fn App.got_tmdb_title(mut s: App, found: Option<(Item, Vec<i64>)>) {
+    s.details_waiting = false
+    let old = s.open.clone()
+    if found is .Some(d) {
+        s.open = d.0.clone()
+        s.open.pic = old.pic
+        s.open.video = old.video.clone()
+        if s.open.poster.len() == 0 { s.open.poster = old.poster.clone() }
+        if s.open.rating.len() == 0 { s.open.rating = old.rating.clone() }
+        // A title without IMDb's number on TMDB keeps the one it came with.
+        if !s.open.id.starts_with("tt") { s.open.id = old.id.clone() }
+        let known = false
+        for a in s.ages { if a.0 == s.open.id && a.1.len() > 0 { known = true } }
+        if s.open.age.len() > 0 && !known { s.ages.push((s.open.id.clone(), s.open.age.clone())); s.ages_dirty = true }
+        if s.open.id != old.id || old.poster.len() == 0 {
+            if s.open_pic.id == old.id && !s.open_pic.im.is_none() { s.open_pic.id = s.open.id.clone() }
+            else if is_web(s.open.poster) { s.todo.push(Request { want: .OpenPic { id: s.open.id.clone() }, url: s.open.poster.clone() }) }
+        }
+        s.episodes = []
+        s.seasons_left = 0
+        let at: u64 = 0
+        while at < d.1.len() {
+            let some = ""
+            for i in at..std.num.min<u64>(at + 20, d.1.len()) { some = "$some${if some.len() > 0 { "," } else { "" }}season/${d.1[i]}" }
+            at += 20
+            s.seasons_left += 1
+            s.details_waiting = true
+            s.todo.push(Request { want: .TmdbSeasons { id: s.open.id.clone() }, url: tmdb_link("tv/${escape(s.open.tmdb)}", "append_to_response=$some", s.tmdb_key) })
+        }
+    }
+    if s.open.kind == "movie" && old.id.starts_with("tmdb:") {
+        for e in s.seen { if e.id == s.open.id && !e.done { s.start_at = e.at } }
+        s.ask_streams(s.open.id.clone())
+    }
+}
+
+pub fn App.got_tmdb_seasons(mut s: App, id: str, found: Vec<Episode>) {
+    if id != s.open.id || s.seasons_left == 0 { return }
+    s.seasons_left -= 1
+    for e in found { s.episodes.push(e.clone()) }
+    if s.seasons_left > 0 { return }
+    s.details_waiting = false
+    s.episodes.sort_by { a, b => if a.season != b.season { a.season.cmp(b.season) } else { a.number.cmp(b.number) } }
+    s.first_season()
+}
+
+/// Opens the first season, or the one you were watching.
+pub fn App.first_season(mut s: App) {
+    s.season = 1
+    if s.episodes.len() > 0 { let any = false; for e in s.episodes { if e.season == 1 { any = true } }; if !any { s.season = s.episodes[0].season } }
+    s.apply_show_history()
+}
+
+/// What TMDB only says one title at a time: IMDb's number, country and age rating.
+pub fn App.got_fill(mut s: App, id: str, found: Option<Item>) {
+    let mark = ""
+    let known = id.clone()
+    if found is .Some(full) {
+        mark = full.age.clone()
+        for i in 0..s.items.len() {
+            if s.items[i].id != id { continue }
+            known = full.id.clone()
+            // Another plugin may have given the same film already.
+            for o in s.items { if o.id == full.id && full.id != id { known = "" } }
+            s.items[i].id = known.clone()
+            s.items[i].country = full.country.clone()
+            s.items[i].runtime = full.runtime.clone()
+            if s.query.trim().len() > 0 && !s.fits(s.items[i]) { s.items[i].id = "" }
+            if s.rated_to > i { s.rated_to = i }
+        }
+    }
+    s.got_age(known, mark)
+}
+
+/// Checks a key with TMDB before it is kept.
+fn App.add_key(mut s: App) {
+    let key = s.key_text.trim().clone()
+    if key.len() == 0 || s.key_try.len() > 0 { return }
+    if !looks_like_key(key) { s.key_note = "That isn't the right one. On TMDB's page, copy the short one called API Key."; return }
+    s.key_note = "Checking the key…"
+    s.todo.push(Request { want: .Key, url: tmdb_link("authentication", "", key) })
+    s.key_try = key
+}
+
+pub fn App.got_key(mut s: App, ok: bool) {
+    if ok {
+        s.tmdb_key = s.key_try.clone()
+        s.key_text = ""
+        s.key_note = ""
+        s.key_dirty = true
+        s.home_reload = true
+        s.backup = s.plugins[0].state == .Down
+    } else { s.key_note = "TMDB didn't accept that key. Check it and your internet, then try again." }
+    s.key_try = ""
+}
+
+/// Cinemeta or TMDB for lists, search and film pages.
+fn App.choose_info(mut s: App, tmdb: bool) {
+    if tmdb && s.tmdb_key.len() == 0 { s.key_note = "Add your free TMDB key below first."; return }
+    s.key_note = ""
+    s.settings.tmdb = tmdb
+    s.settings_dirty = true
+    s.home_reload = true
+    s.list = 0
+    if !tmdb { s.recheck() }
+}
+
+/// Finds a title's age rating: remembered, or asked for. Films are known by their IMDb number, shows only by TMDB's.
+fn App.find_age(mut s: App, at: u64) {
+    if s.tmdb_key.len() == 0 { return }
+    let id = s.items[at].id.clone()
+    if s.on_tmdb() && id.starts_with("tmdb:") {
+        s.ages_waiting += 1
+        s.todo.push(Request { want: .Fill { id: id.clone() }, url: title_link(s.items[at].kind == "series", "${id[5..id.len()]}", s.tmdb_key) })
+        return
+    }
+    for a in s.ages { if a.0 == id { s.items[at].age = a.1.clone(); return } }
+    let show = s.items[at].kind == "series"
+    if (show && s.items[at].tmdb.len() == 0) || (!show && !id.starts_with("tt")) { return }
+    s.ages_waiting += 1
+    let path = if show { "tv/${escape(s.items[at].tmdb)}/content_ratings" } else { "movie/${escape(id)}/release_dates" }
+    s.todo.push(Request { want: .Age { id }, url: "https://api.themoviedb.org/3/$path?api_key=${s.tmdb_key}" })
+}
+
+/// Keeps an answer, so the same title is never asked for twice. Unrated ones are asked again next time the app opens.
+pub fn App.got_age(mut s: App, id: str, mark: str) {
+    if s.ages_waiting > 0 { s.ages_waiting -= 1 }
+    if s.ages.len() >= 5000 { s.ages = [] }
+    s.ages.push((id.clone(), mark.clone()))
+    if mark.len() > 0 { s.ages_dirty = true }
+    for i in 0..s.items.len() { if s.items[i].id == id { s.items[i].age = mark.clone() } }
+}
+
+/// Adds titles that fit the filter and are not already in the list; answers how many were new.
+pub fn App.add_items(mut s: App, move found: Vec<Item>) -> u64 {
+    let added: u64 = 0
+    s.got += found.len()
+    for it in found {
+        if !s.fits(it) { added += 1; continue }
+        let known = false
+        for old in s.items { if old.id == it.id || (it.tmdb.len() > 0 && old.tmdb == it.tmdb) { known = true } }
+        if known || s.items.len() >= MOST_ITEMS { continue }
+        let x = it.clone()
+        x.pic = s.items.len()
+        if is_web(x.poster) { s.todo.push(Request { want: .Pic { gen: s.list_gen, at: x.pic }, url: x.poster.clone() }) }
+        s.items.push(move x)
+        s.find_age(s.items.len() - 1)
+        added += 1
+    }
+    added
+}
+
+fn App.show(mut s: App, at: u64) {
+    if at >= s.items.len() { return }
+    let it = s.items[at].clone()
+    s.open_episode = false
+    s.reveal(it)
+}
+
+fn App.reveal(mut s: App, item: Item) {
+    s.open = item.clone()
+    if !(s.page is .Player || s.page is .Details) { s.back_to = s.page }
+    s.page = .Details
+    if is_web(s.open.poster) { s.todo.push(Request { want: .OpenPic { id: s.open.id.clone() }, url: s.open.poster.clone() }) }
+    s.open_gen += 1
+    s.episodes = []
+    s.streams = []
+    s.episode = ""
+    s.episode_name = ""
+    s.start_at = 0.0
+    s.note = ""
+    s.streams_waiting = 0
+    s.streams_asked = 0
+    s.details_waiting = false
+    s.season = 1
+    let ours = s.open.id.starts_with("tmdb:")
+    if (s.on_tmdb() && (ours || s.open.id.starts_with("tt"))) { s.ask_tmdb() }
+    for i in 0..s.plugins.len() {
+        let p = s.plugins[i]
+        if !s.details_waiting && p.can("meta", s.open.kind, s.open.id) {
+            s.details_waiting = true
+            s.todo.push(Request { want: .Details { gen: s.open_gen, main: i == 0 }, url: "${p.base}/meta/${escape(s.open.kind)}/${escape(s.open.id)}.json" })
+        }
+    }
+    if ours && !s.details_waiting && s.tmdb_key.len() > 0 { s.ask_tmdb() }
+    let waits = false
+    for r in s.todo { if r.want is .TmdbTitle { .. } && ours { waits = true } }
+    let seen_found: Option<Seen> = .None
+    for e in s.seen { if seen_found is .None && e.id == s.open.id && !e.done { seen_found = .Some(e.clone()) } }
+    if s.open.kind == "movie" {
+        if seen_found is .Some(e) { s.start_at = e.at }
+        if waits { return }
+        let id = if s.open.video.len() > 0 { s.open.video.clone() } else { s.open.id.clone() }
+        s.ask_streams(id)
+    } else if s.open.kind == "series" {
+        if s.open_episode && seen_found is .Some(e) && e.episode.len() > 0 {
+            s.episode = e.episode.clone()
+            s.episode_name = e.episode_name.clone()
+            s.start_at = e.at
+            s.ask_streams(e.episode.clone())
+        }
+    }
+}
+
+fn App.apply_show_history(mut s: App) {
+    if s.open.kind != "series" || s.episodes.len() == 0 { return }
+    if s.episode.len() > 0 {
+        for e in s.episodes { if e.id == s.episode { s.season = e.season } }
+        return
+    }
+    let pick_season: i64 = 1
+    let found = false
+    for h in s.seen {
+        if !found && h.id == s.open.id && h.episode.len() > 0 {
+            for e in s.episodes {
+                if !found && e.id == h.episode { pick_season = e.season; found = true }
+            }
+        }
+    }
+    if found { s.season = pick_season }
+}
+
+fn App.pick_episode(mut s: App, i: u64) {
+    if i >= s.episodes.len() { return }
+    let id = s.episodes[i].id.clone()
+    s.episode_name = "${s.episodes[i].number}. ${s.episodes[i].name}"
+    s.start_at = 0.0
+    for h in s.seen {
+        if h.id == s.open.id && !h.done && h.episode == id { s.start_at = h.at }
+    }
+    s.ask_streams(id)
+}
+
+pub fn App.next_up(s: App) -> Option<Episode> { next_episode(s.episodes, s.play_episode) }
+
+fn App.upsert_seen(mut s: App, e: Seen) {
+    let i: u64 = 0
+    while i < s.seen.len() {
+        if s.seen[i].id == e.id { try { let _ = s.seen.remove(i)? } catch { std.NotFound { .. } => {} } } else { i += 1 }
+    }
+    let out: Vec<Seen> = []
+    out.push(e.clone())
+    for old in s.seen { if out.len() < 200 { out.push(old.clone()) } }
+    s.seen = out
+    s.cont_dirty = true
+}
+
+fn App.mark_watched(mut s: App, id: str) {
+    if id.len() > 0 && !has(s.watched, id) && s.watched.len() < 5000 {
+        s.watched.push(id.clone())
+        s.watched_dirty = true
+    }
+}
+
+/// Forgets a title: its place, its watch time, and for a show the ticks on its episodes.
+pub fn App.remove_seen(mut s: App, id: str) {
+    let seen: Vec<Seen> = []
+    for e in s.seen { if e.id != id { seen.push(e.clone()) } }
+    s.seen = seen
+    let watched: Vec<str> = []
+    for w in s.watched { if !w.starts_with("$id:") { watched.push(w.clone()) } }
+    s.watched = watched
+    let diary: Vec<Viewing> = []
+    for x in s.diary { if x.id != id { diary.push(x.clone()) } }
+    s.diary = diary
+    s.diary_dirty = true
+    s.history_dirty = true
+    s.watched_dirty = true
+    s.cont_dirty = true
+}
+
+/// Takes a title out of Continue watching. History keeps it, and playing it brings it back.
+pub fn App.hide_seen(mut s: App, id: str) {
+    for i in 0..s.seen.len() { if s.seen[i].id == id { s.seen[i].hidden = true } }
+    s.history_dirty = true
+    s.cont_dirty = true
+}
+
+/// The titles whose posters are needed: Continue watching, and the top of History while it is open.
+pub fn App.seen_wanted(s: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let going: u64 = 0
+    for i in 0..s.seen.len() {
+        let on = s.seen[i].going()
+        if (on && going < 12) || (s.page is .History && i < 40) { out.push(i) }
+        if on { going += 1 }
+    }
+    out
+}
+
+/// Started, not finished, and not taken off Continue watching.
+pub fn Seen.going(e: Seen) -> bool { !e.done && !e.hidden }
+
+pub fn App.record_place(mut s: App) {
+    if !s.recording || s.play_id.len() == 0 || s.at < 30.0 { return }
+    // Leaving during the credits counts as watched, and the show moves on.
+    if finished(s.at, s.length) && s.play_kind == "series" { s.finish_episode(s.next_up()); return }
+    let done = finished(s.at, s.length)
+    let ep = if s.play_kind == "series" { s.play_episode.clone() } else { "" }
+    let ep_name = if s.play_kind == "series" { s.play_episode_name.clone() } else { "" }
+    s.upsert_seen(Seen { id: s.play_id.clone(), kind: s.play_kind.clone(), name: s.play_name.clone(), poster: s.play_poster.clone(), episode: ep, episode_name: ep_name, at: s.at, length: s.length, done, when: s.now, hidden: false })
+    s.history_dirty = true
+}
+
+fn App.finish_episode(mut s: App, next: Option<Episode>) {
+    s.mark_watched(s.play_episode.clone())
+    if s.play_id.len() == 0 { return }
+    match next {
+        .Some(ep) => {
+            s.upsert_seen(Seen { id: s.play_id.clone(), kind: s.play_kind.clone(), name: s.play_name.clone(), poster: s.play_poster.clone(), episode: ep.id.clone(), episode_name: "${ep.number}. ${ep.name}", at: 0.0, length: 0.0, done: false, when: s.now, hidden: false })
+        }
+        .None => {
+            s.upsert_seen(Seen { id: s.play_id.clone(), kind: s.play_kind.clone(), name: s.play_name.clone(), poster: s.play_poster.clone(), episode: s.play_episode.clone(), episode_name: s.play_episode_name.clone(), at: s.length, length: s.length, done: true, when: s.now, hidden: false })
+        }
+    }
+    s.history_dirty = true
+    s.cont_dirty = true
+}
+
+pub fn App.begin_next(mut s: App, at_end: bool) {
+    if s.next_wait { return }
+    if next_episode(s.episodes, s.play_episode.clone()) is .Some(ep) {
+        s.finish_episode(.Some(ep.clone()))
+        // With auto-play off, stop on the next episode's page, ready to play.
+        let wait = at_end && !s.settings.auto_next
+        if wait { s.stop = true; s.page = .Details }
+        s.recording = false
+        s.episode = ep.id.clone()
+        s.episode_name = "${ep.number}. ${ep.name}"
+        s.start_at = 0.0
+        s.streams = []
+        s.note = ""
+        s.next_wait = !wait
+        s.ask_streams(ep.id.clone())
+        if s.streams_asked == 0 {
+            s.next_wait = false
+            s.stop = true
+            s.page = .Details
+            s.note = "No streams for the next episode."
+        }
+        return
+    }
+    if at_end {
+        s.finish_episode(.None)
+        s.recording = false
+        s.stop = true
+        s.page = .Details
+        s.note = ""
+    } else {
+        if s.recording && s.at >= 30.0 { s.record_place() }
+        s.recording = false
+        s.stop = true
+        s.page = .Details
+        s.note = "No more episodes."
+    }
+}
+
+pub fn App.pick_next_stream(mut s: App) {
+    if !s.next_wait || s.streams_waiting > 0 { return }
+    s.next_wait = false
+    let best: i64 = 0 - 1
+    let first: i64 = 0 - 1
+    for i in 0..s.streams.len() {
+        if s.streams[i].url.len() > 0 {
+            if first < 0 { first = i.to_i64() }
+            if best < 0 && s.streams[i].plugin == s.play_plugin && s.streams[i].name == s.play_stream_name { best = i.to_i64() }
+        }
+    }
+    if best >= 0 { s.play = .Some(best.to_u64()) }
+    else if first >= 0 { s.play = .Some(first.to_u64()) }
+    else {
+        s.page = .Details
+        s.stop = true
+        s.recording = false
+        s.note = "No streams for the next episode."
+    }
+}
+
+fn App.in_list(s: App, id: str) -> bool { for x in s.my_list { if x.id == id { return true } }; false }
+
+fn App.toggle_save(mut s: App) {
+    let id = s.open.id.clone()
+    if s.in_list(id) {
+        let i: u64 = 0
+        while i < s.my_list.len() {
+            if s.my_list[i].id == id { try { let _ = s.my_list.remove(i)? } catch { std.NotFound { .. } => {} } } else { i += 1 }
+        }
+    } else {
+        let out: Vec<Item> = []
+        out.push(s.open.clone())
+        for old in s.my_list { if out.len() < 200 { out.push(old.clone()) } }
+        s.my_list = out
+    }
+    s.list_dirty = true
+}
+
+pub fn App.resume(mut s: App, id: str) {
+    let found: Option<Seen> = .None
+    for e in s.seen { if found is .None && e.id == id { found = .Some(e.clone()) } }
+    if found is .Some(e) {
+        if e.kind == "file" {
+            s.play_file = e.id.clone()
+            s.start_at = if e.done { 0.0 } else { e.at }
+        } else {
+            let it = Item { id: e.id.clone(), kind: e.kind.clone(), name: e.name.clone(), year: "", poster: e.poster.clone(), about: "", rating: "", runtime: "", genres: "", video: "", country: "", tmdb: "", age: "", pic: 0 }
+            s.open_episode = e.kind == "series"
+            s.reveal(it)
+        }
+    }
+}
+
+fn App.recompute_start(mut s: App) {
+    if !(s.page is .Details) { return }
+    s.start_at = 0.0
+    for h in s.seen {
+        if h.id == s.open.id && !h.done {
+            if s.open.kind == "series" { if h.episode == s.episode { s.start_at = h.at } }
+            else { s.start_at = h.at }
+        }
+    }
+}
+
+fn App.ask_streams(mut s: App, id: str) {
+    s.episode = id.clone()
+    s.more_streams = false
+    s.streams = []
+    s.note = ""
+    s.open_gen += 1
+    s.streams_waiting = 0
+    s.streams_asked = 0
+    // The details may still be on their way; keep that request valid.
+    for r in 0..s.todo.len() { if s.todo[r].want is .Details { main, .. } { s.todo[r].want = .Details { gen: s.open_gen, main } } else if s.todo[r].want is .TmdbFind { .. } { s.todo[r].want = .TmdbFind { gen: s.open_gen } } else if s.todo[r].want is .TmdbTitle { .. } { s.todo[r].want = .TmdbTitle { gen: s.open_gen } } }
+    for p in s.plugins {
+        if p.can("stream", s.open.kind, id) {
+            s.streams_waiting += 1
+            s.streams_asked += 1
+            s.todo.push(Request { want: .Streams { gen: s.open_gen, plugin: p.name.clone() }, url: "${p.base}/stream/${escape(s.open.kind)}/${escape(id)}.json" })
+        }
+    }
+}
+
+fn clamp_int(n: i64, lo: i64, hi: i64) -> i64 { if n < lo { lo } else if n > hi { hi } else { n } }
+
+fn App.choose_lang(mut s: App, code: str) {
+    let want = lang_key(code)
+    s.view_lang = want.clone()
+    if want.len() > 0 { s.settings.lang = want.clone() }
+    s.settings.subs = true
+    s.settings_dirty = true
+    s.auto_done = true
+    let found = false
+    for t in s.tracks {
+        if !found && !t.sound && lang_key(t.lang) == want { s.sub_set = .Some(t.id); found = true }
+    }
+    if !found {
+        for i in 0..s.plugin_subs.len() {
+            if !found && !s.plugin_subs[i].loaded && lang_key(s.plugin_subs[i].lang) == want {
+                s.plugin_subs[i].loaded = true
+                s.add_sub = .Some(i)
+                found = true
+            }
+        }
+    }
+    s.tune = true
+    s.refresh_tracks = true
+}
+
+fn App.pick_plugin(mut s: App, i: u64) {
+    if i >= s.plugin_subs.len() || s.plugin_subs[i].loaded { return }
+    let lang = s.plugin_subs[i].lang.clone()
+    s.plugin_subs[i].loaded = true
+    s.add_sub = .Some(i)
+    let key = lang_key(lang)
+    s.view_lang = key.clone()
+    if key.len() > 0 { s.settings.lang = key }
+    s.settings.subs = true
+    s.settings_dirty = true
+    s.auto_done = true
+    s.tune = true
+    s.refresh_tracks = true
+}
+
+fn App.pick_sound(mut s: App, id: i64) {
+    for t in s.tracks {
+        if t.sound && t.id == id {
+            s.aid_set = .Some("${id}")
+            if t.lang.len() > 0 { s.settings.sound = lang_key(t.lang); s.settings_dirty = true }
+            s.refresh_tracks = true
+            return
+        }
+    }
+}
+
+fn App.apply_film(mut s: App) {
+    let sound_found = false
+    if s.settings.sound.len() > 0 {
+        let want = lang_key(s.settings.sound)
+        for t in s.tracks {
+            if !sound_found && t.sound && lang_key(t.lang) == want {
+                if !t.on { s.aid_set = .Some("${t.id}") }
+                sound_found = true
+            }
+        }
+    }
+    if !sound_found {
+        let on = false
+        for t in s.tracks { if t.sound && t.on { on = true } }
+        if !on { s.aid_set = .Some("auto") }
+    }
+    if s.settings.subs {
+        let want = lang_key(s.settings.lang)
+        let found = false
+        for t in s.tracks {
+            if !found && !t.sound && lang_key(t.lang) == want {
+                if !t.on { s.sub_set = .Some(t.id) }
+                found = true
+            }
+        }
+        if found { s.auto_done = true }
+    } else { s.auto_done = true }
+    s.tune = true
+}
+
+fn App.try_auto_plugin(mut s: App) {
+    if s.auto_done || !s.settings.subs || s.tracks.len() == 0 { return }
+    let want = lang_key(s.settings.lang)
+    for t in s.tracks { if !t.sound && lang_key(t.lang) == want { s.auto_done = true; return } }
+    for i in 0..s.plugin_subs.len() {
+        if !s.plugin_subs[i].loaded && lang_key(s.plugin_subs[i].lang) == want {
+            s.plugin_subs[i].loaded = true
+            s.add_sub = .Some(i)
+            s.auto_done = true
+            return
+        }
+    }
+}
+
+fn App.pick_track(mut s: App, id: i64) {
+    for t in s.tracks {
+        if !t.sound && t.id == id {
+            let key = lang_key(t.lang)
+            s.view_lang = key.clone()
+            if key.len() > 0 { s.settings.lang = key }
+            s.settings.subs = true
+            s.settings_dirty = true
+            s.auto_done = true
+            s.sub_set = .Some(id)
+            s.tune = true
+            s.refresh_tracks = true
+            return
+        }
+    }
+}
+
+fn App.subs_off(mut s: App) {
+    s.settings.subs = false
+    s.settings_dirty = true
+    s.auto_done = true
+    s.tune = true
+    s.refresh_tracks = true
+}
+
+fn App.toggle_subs(mut s: App) {
+    if s.settings.subs {
+        s.settings.subs = false
+        s.settings_dirty = true
+        s.auto_done = true
+        s.tune = true
+        s.refresh_tracks = true
+        return
+    }
+    s.settings.subs = true
+    s.settings_dirty = true
+    s.refresh_tracks = true
+    let on = false
+    for t in s.tracks { if !t.sound && t.on { on = true } }
+    if on { s.tune = true } else { s.choose_lang(s.settings.lang.clone()) }
+}
+
+pub fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Go(p) => { if p is .Plugins { s.recheck() }; s.page = p; s.menu = 0; s.key_ask = false; s.key_note = ""; s.ask_clear = false; s.cont_dirty = true; s.removing = .None; s.panel = .None }
+        .Kind(k) => { s.kind = k; s.list = 0; s.load_list(false) }
+        .List(l) => { s.list = l; s.query = ""; s.load_list(false) }
+        .Query(q) => { s.query = move q; s.search_at = 1 }
+        .Menu(n) => s.menu = if s.menu == n { 0 } else { n }
+        .Pick(at) => {
+            let n = s.menu
+            s.menu = 0
+            if n == LISTS { s.list = at; s.query = ""; s.load_list(false) }
+            else if n == SUB_LANG { if at < LANGS.len() { s.settings.lang = LANGS[at].0.clone(); s.settings_dirty = true } }
+            else if n == SOUND_LANG { s.settings.sound = if at == 0 || at > LANGS.len() { "" } else { LANGS[at - 1].0.clone() }; s.settings_dirty = true }
+            else if n > LISTS && n < s.picks.len() { s.picks[n] = at; if n != RATING && n != AGE && n != SORT { s.load_list(false) } }
+        }
+        .NoFilter => { s.menu = 0; s.picks = [0, 0, 0, 0, 0, 0, 0, 0]; s.load_list(false) }
+        .More => if s.list_waiting == 0 { s.load_list(true) }
+        .Retry => {
+            s.backup = false
+            if !s.on_tmdb() && s.plugins[0].state == .Down { s.recheck(); s.list_failed = false; s.list_waiting = 1 } else { s.load_list(false) }
+        }
+        .Info(tmdb) => s.choose_info(tmdb)
+        .Theme(n) => if n < THEMES.len() { s.settings.theme = n; s.settings_dirty = true }
+        .Period(n) => s.period = n
+        .KeyText(t) => { s.key_text = move t; s.key_note = "" }
+        .AddKey => s.add_key()
+        .KeySite => s.browse = "https://www.themoviedb.org/settings/api"
+        .DropKey => if !s.key_ask { s.key_ask = true } else {
+            s.key_ask = false
+            s.tmdb_key = ""
+            s.key_dirty = true
+            s.backup = false
+            if s.settings.tmdb { s.settings.tmdb = false; s.settings_dirty = true; s.list = 0 }
+            s.home_reload = true
+        }
+        .Show(at) => s.show(at)
+        .Back => { s.panel = .None; if s.page is .Player { s.save_place = true; s.stop = true; s.page = s.from } else { s.page = s.back_to } }
+        .Season(n) => s.season = n
+        .Episode(i) => s.pick_episode(i)
+        .Play(i) => s.play = .Some(i)
+        .Link(t) => { s.link = move t; s.link_note = ""; s.setup_page = "" }
+        .Add => { s.asked = false; s.offer = .None; s.add_plugin() }
+        .Shop(on) => { s.browsing = on; s.link_note = ""; s.setup_page = ""; s.removing = .None; if on { s.load_shop() } }
+        .Give(n) => s.give = n
+        .Find(t) => s.find = move t
+        .AddFrom(i) => if i < s.shop.len() && !s.link_busy { s.link = s.shop[i].base.clone(); s.asked = false; s.add_plugin() }
+        .Site(base) => s.browse = "$base/configure"
+        .Switch(i) => if i > 0 && i < s.plugins.len() { s.plugins[i].off = !s.plugins[i].off; s.changed = true }
+        .Accept(yes) => {
+            if yes && s.offer is .Some(p) { s.place_plugin(p.clone()) } else { s.link = "" }
+            s.offer = .None
+        }
+        .FromWeb(t) => if base_of(t).len() > 0 && !s.link_busy {
+            if s.page is .Player { s.save_place = true; s.stop = true }
+            s.page = .Plugins
+            s.panel = .None
+            s.menu = 0
+            s.browsing = false
+            s.offer = .None
+            s.link = move t
+            s.asked = true
+            s.add_plugin()
+        }
+        .Remove(i) => {
+            if (s.removing ?? 999) == i && i >= BUILT_IN && i < s.plugins.len() {
+                try { let _ = s.plugins.remove(i)? } catch { std.NotFound { .. } => {} }
+                s.removing = .None
+                s.changed = true
+                s.list = 0
+                s.load_list(false)
+            } else { s.removing = .Some(i) }
+        }
+        .Setup => s.browse = s.setup_page.clone()
+        .Open => s.pick = true
+        .Pause => s.pause = true
+        .Skip(d) => s.skip += d
+        .Jump(p) => s.jump = .Some(p * s.length)
+        .Volume(d) => s.loud += d
+        .Mute => s.mute = true
+        .Subtitles => s.toggle_subs()
+        .Full => cmds.fullscreen()
+        .Panel(p) => if s.page is .Player { s.panel = if s.panel == p { .None } else { p } }
+        .Escape => { if s.panel != .None { s.panel = .None } else if s.page is .Player { s.save_place = true; s.stop = true; s.page = s.from } }
+        .SubsOff => s.subs_off()
+        .PickLang(code) => if s.page is .Player { s.choose_lang(code) }
+        .PickSub(id) => if s.page is .Player { s.pick_track(id) }
+        .PickPluginSub(i) => if s.page is .Player { s.pick_plugin(i) }
+        .PickSound(id) => if s.page is .Player { s.pick_sound(id) }
+        .Delay(d) => { s.delay = clamp_int(s.delay + d, 0 - 600, 600); s.tune = true }
+        .Size(d) => { let n = clamp_int(s.settings.size.to_i64() + d, 50, 250); s.settings.size = n.to_u64(); s.settings_dirty = true; s.tune = true }
+        .Height(d) => { let n = clamp_int(s.settings.height.to_i64() + d, 0, 50); s.settings.height = n.to_u64(); s.settings_dirty = true; s.tune = true }
+        .MoreLangs => s.more_langs = !s.more_langs
+        .Resume(id) => s.resume(id)
+        .RemoveSeen(id) => s.remove_seen(id)
+        .HideSeen(id) => s.hide_seen(id)
+        .AskClear(on) => s.ask_clear = on
+        .SubsOn(on) => { s.settings.subs = on; s.settings_dirty = true }
+        .AutoNext(on) => { s.settings.auto_next = on; s.settings_dirty = true }
+        .HomeOn(shows) => {
+            s.settings.shows = shows
+            s.settings_dirty = true
+            // Home follows at once.
+            let k: u64 = if shows { 1 } else { 0 }
+            if s.kind != k { s.kind = k; s.list = 0; s.query = ""; s.load_list(false) }
+        }
+        .Sharp(n) => { s.settings.sharp = n; s.settings_dirty = true; s.more_streams = false }
+        .MoreStreams => s.more_streams = true
+        .ClearSeen => { s.diary = []; s.diary_dirty = true; s.seen = []; s.watched = []; s.ask_clear = false; s.history_dirty = true; s.watched_dirty = true; s.cont_dirty = true }
+        .StartAgain => { for i in 0..s.seen.len() { if s.seen[i].id == s.open.id { s.seen[i].at = 0.0 } }; s.history_dirty = true; s.start_at = 0.0 }
+        .ToggleSave => if s.page is .Details { s.toggle_save() }
+        .ShowMy(i) => if i < s.my_list.len() { let it = s.my_list[i].clone(); s.open_episode = false; s.reveal(it) }
+        .NextEp => if s.page is .Player && s.play_kind == "series" { s.begin_next(false) }
+    }
+    move cmds
+}
+
+fn App.add_plugin(mut s: App) {
+    if s.link.trim().len() == 0 || s.link_busy { return }
+    s.setup_page = ""
+    let base = base_of(s.link)
+    if base.len() == 0 { s.link_note = "That doesn't look like a plugin link. It should start with https:// or stremio://"; return }
+    for p in s.plugins { if p.base == base { s.link_note = "${p.name} is already added"; return } }
+    s.link_busy = true
+    s.link_note = "Checking the plugin…"
+    s.todo.push(Request { want: .Plugin { base: base.clone() }, url: "$base/manifest.json" })
+}
+
+/// Takes in a plugin's answer about itself.
+pub fn App.got_plugin(mut s: App, base: str, found: Option<Plugin>) {
+    // One we already have was asked again whether it works.
+    for i in 0..s.plugins.len() { if s.plugins[i].base == base { s.settle(i, found); if i == 0 { s.main_answered() }; return } }
+    s.link_busy = false
+    match found {
+        .None => s.link_note = "No plugin answered at that link. Check it and try again."
+        .Some(p) => {
+            if p.setup { s.link_note = "${p.name} needs setting up on its website first. Then copy the install link it gives you and paste it here."; s.setup_page = "$base/configure"; return }
+            if s.asked { s.link = ""; s.link_note = ""; s.offer = .Some(p.clone()) } else { s.place_plugin(p.clone()) }
+        }
+    }
+}
+
+/// Notes whether a plugin's website answered, and takes over what it said.
+pub fn App.settle(mut s: App, at: u64, found: Option<Plugin>) {
+    match found {
+        .Some(p) => { let off = s.plugins[at].off; s.plugins[at] = p.clone(); s.plugins[at].off = off }
+        .None => s.plugins[at].state = .Down
+    }
+}
+
+/// Asks the plugins that didn't answer to try once more.
+fn App.recheck(mut s: App) {
+    for i in 0..s.plugins.len() {
+        if s.plugins[i].state != .Down { continue }
+        s.plugins[i].state = .Checking
+        s.todo.push(Request { want: .Plugin { base: s.plugins[i].base.clone() }, url: "${s.plugins[i].base}/manifest.json" })
+    }
+}
+
+/// Adds a plugin. A newer copy replaces your old one; your own copy of a built-in one switches that one off.
+pub fn App.place_plugin(mut s: App, p: Plugin) {
+    s.link = ""
+    s.changed = true
+    for i in BUILT_IN..s.plugins.len() { if s.plugins[i].id == p.id { s.plugins[i] = p.clone(); s.link_note = "${p.name} was updated"; return } }
+    s.link_note = "${p.name} was added"
+    for i in 1..std.num.min<u64>(BUILT_IN, s.plugins.len()) { if s.plugins[i].id == p.id { s.plugins[i].off = true; s.link_note = "${p.name} was added, and takes the place of the built-in one" } }
+    s.plugins.push(p.clone())
+}
+
+fn App.load_shop(mut s: App) {
+    if s.shop.len() > 0 || s.shop_left > 0 { return }
+    s.shop_failed = false
+    s.shop_left = 2
+    s.todo.push(Request { want: .Shop { community: false }, url: "https://api.strem.io/addonsofficialcollection.json" })
+    s.todo.push(Request { want: .Shop { community: true }, url: "https://api.strem.io/addonscollection.json" })
+}
+
+/// Stremio's own plugins go first, then the community's.
+pub fn App.got_shop(mut s: App, community: bool, found: Vec<Plugin>) {
+    if s.shop_left > 0 { s.shop_left -= 1 }
+    if found.len() == 0 { s.shop_failed = true }
+    let first = if community { s.shop.clone() } else { found.clone() }
+    let rest = if community { found.clone() } else { s.shop.clone() }
+    let out: Vec<Plugin> = []
+    for list in [first, rest] { for p in list { let known = false; for o in out { if o.id == p.id { known = true } }; if !known { out.push(p.clone()) } } }
+    s.shop = out
+}
+
+/// Which of them match the search and the chosen kind.
+pub fn App.shop_shown(s: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let want = ascii_lower(s.find.trim())
+    for i in 0..s.shop.len() {
+        let p = s.shop[i]
+        if s.give > 0 && !p.gives(GIVES[s.give].0) { continue }
+        if want.len() > 0 && !ascii_lower("${p.name} ${p.about}").contains(want) { continue }
+        out.push(i)
+    }
+    out
+}
+
+
+// ---------- look ----------
+/// The colours of a theme: how its dark shades lean, in hundredths of red, green and blue, and its accent.
+pub const THEMES: [(str, (u32, u32, u32), (u32, u32, u32)); 4] = [
+    ("Moth", (100, 100, 100), (255, 196, 84))
+    ("Midnight", (90, 100, 125), (140, 185, 255))
+    ("Velvet", (145, 78, 92), (236, 190, 112))
+    ("Forest", (78, 118, 92), (232, 222, 178))
+]
+@derive(Copy)
+pub struct Look { theme: u64 }
+pub fn App.look(s: App) -> Look { Look { theme: s.settings.theme } }
+
+/// A shade from 0 to 255. Dark ones lean to the theme's colour; light ones, used for words, stay nearly white.
+pub fn Look.grey(l: Look, v: u8) -> ui.Color {
+    let x = v.to_u32()
+    if l.theme == 0 || l.theme >= THEMES.len() { return ui.Color.srgb(v, v, v, 1.0) }
+    // Midnight's background is true black, and what lies on it is spread out to stay visible.
+    if l.theme == 1 && x < 54 { x = if x <= 18 { 0 } else { (x - 18) * 3 / 2 } }
+    let lean = THEMES[l.theme].1
+    ui.Color.srgb(leaned(x, lean.0), leaned(x, lean.1), leaned(x, lean.2), 1.0)
+}
+fn leaned(x: u32, part: u32) -> u8 { std.num.min<u32>(x * (part * (255 - x) + 100 * x) / 25500, 255).to_u8() }
+pub fn Look.accent(l: Look) -> ui.Color { let a = THEMES[std.num.min<u64>(l.theme, THEMES.len() - 1)].2; ui.Color.srgb(a.0.to_u8(), a.1.to_u8(), a.2.to_u8(), 1.0) }
+/// The accent under the pointer: a little lighter.
+pub fn Look.hover(l: Look) -> ui.Color { let a = THEMES[std.num.min<u64>(l.theme, THEMES.len() - 1)].2; ui.Color.srgb((a.0 + (255 - a.0) / 4).to_u8(), (a.1 + (255 - a.1) / 4).to_u8(), (a.2 + (255 - a.2) / 4).to_u8(), 1.0) }
+fn ink(size: f32, face: u8, c: ui.Color) -> ui.Style { ui.Style { font: ui.Font.sized(size, face), color: .Some(c) } }
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+fn tenths(t: i64) -> str {
+    let neg = t < 0
+    let a = if neg { 0 - t } else { t }
+    "${if neg { "-" } else { "" }}${a / 10}.${a % 10}"
+}
+fn scale_str(size: u64) -> str { "${size / 100}.${(size % 100) / 10}0" }
+pub fn clock(t: f64) -> str {
+    let s = t.to_u64()
+    if s >= 3600 { "${s / 3600}:${two(s / 60 % 60)}:${two(s % 60)}" } else { "${s / 60}:${two(s % 60)}" }
+}
+pub fn file_name(path: str) -> str {
+    let last = path.clone()
+    for part in path.split("/") { if part.len() > 0 { last = part.clone() } }
+    last
+}
+
+pub fn draw(s: App, mut v: ui.View<Msg>) {
+    let th = s.look()
+    let bg = v.style(ui.Style { bg: .Some(if s.page is .Player { th.grey(0u8) } else { th.grey(18u8) }) })
+    v.row("root", ui.Box { h: .Fill, style: bg }) { mut v =>
+        v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, .Open)
+        if s.page is .Player { draw_player(s, mut v) } else {
+            v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods { cmd: true }, .Go(.Home))
+            v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods { cmd: true }, .Go(.MyList))
+            v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods { cmd: true }, .Go(.History))
+            v.key(ui.KeyIn.Char { ch: '4' }, ui.Mods { cmd: true }, .Go(.Plugins))
+            v.key(ui.KeyIn.Char { ch: ',' }, ui.Mods { cmd: true }, .Go(.Settings))
+            draw_side(s, mut v)
+            match s.page {
+                .Home => draw_home(s, mut v)
+                .MyList => draw_my_list(s, mut v)
+                .History => draw_history(s, mut v)
+                .Stats => draw_stats(s, mut v)
+                .Settings => draw_settings(s, mut v)
+                .Files => draw_files(s, mut v)
+                .Plugins => draw_plugins(s, mut v)
+                _ => draw_details(s, mut v)
+            }
+        }
+    }
+}
+
+fn draw_side(s: App, mut v: ui.View<Msg>) {
+    let th = s.look()
+    // The window's own three buttons end 23 points from the top.
+    let look = v.style(ui.Style { bg: .Some(th.grey(26u8)), pad: ui.Insets { left: 12.0, top: 38.0, right: 12.0, bottom: 16.0 } })
+    v.col("side", ui.Box { w: .Fixed(SIDE), h: .Fill, gap: 4.0, style: look }) { mut v =>
+        v.row("logo", ui.Box { h: .Fixed(36.0), align: .Center, gap: 8.0, style: v.style(ui.Style { pad: ui.Insets.xy(7.0, 0.0) }) }) { mut v =>
+            v.row("m", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0) }) { mut v => if !s.logo.is_none() { v.image_styled("p", ui.Size { w: 24.0, h: 24.0 }, s.logo, v.style(ui.Style {})) } }
+            v.text("n", "Flickmoth", v.style(ink(15.0, ui.FACE_SEMIBOLD, th.grey(240u8))))
+        }
+        v.rect("gap", ui.Box { h: .Fixed(6.0) })
+        side_row(th, mut v, "home", "house.fill", "Home", s.page is .Home || s.page is .Details, .Go(.Home))
+        side_row(th, mut v, "mylist", "bookmark.fill", "My list", s.page is .MyList, .Go(.MyList))
+        side_row(th, mut v, "history", "clock.fill", "History", s.page is .History, .Go(.History))
+        side_row(th, mut v, "stats", "chart.bar.fill", "Stats", s.page is .Stats, .Go(.Stats))
+        side_row(th, mut v, "plugins", "puzzlepiece.extension.fill", "Plugins", s.page is .Plugins, .Go(.Plugins))
+        side_row(th, mut v, "file", "play.rectangle.fill", "Open file", s.page is .Files, .Go(.Files))
+        v.space()
+        side_row(th, mut v, "settings", "gearshape.fill", "Settings", s.page is .Settings, .Go(.Settings))
+    }
+}
+
+fn side_row(th: Look, mut v: ui.View<Msg>, key: str, symbol: str, label: str, on: bool, move msg: Msg) {
+    let look = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(10.0, 0.0), bg: .Some(if on { th.grey(52u8) } else { th.grey(26u8) }), hover_bg: .Some(if on { th.grey(52u8) } else { th.grey(38u8) }) })
+    v.row(key, ui.Box { h: .Fixed(34.0), align: .Center, gap: 10.0, style: look }) { mut v =>
+        v.on_click(move msg)
+        v.system_symbol("i", symbol, 18.0, 13.0, 1u8, .Color { color: if on { th.accent() } else { th.grey(160u8) } })
+        v.text("t", label, v.style(ink(13.0, ui.FACE_MEDIUM, if on { th.grey(245u8) } else { th.grey(190u8) })))
+    }
+}
+
+fn chip(th: Look, mut v: ui.View<Msg>, ix: u64, label: str, on: bool, move msg: Msg) {
+    let look = v.style(ui.Style { radius: 13.0, pad: ui.Insets.xy(12.0, 0.0), bg: .Some(if on { th.accent() } else { th.grey(38u8) }), hover_bg: .Some(if on { th.accent() } else { th.grey(56u8) }) })
+    v.row_ix(ix, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: look }) { mut v =>
+        v.on_click(move msg)
+        v.text("t", label, v.style(ink(12.0, ui.FACE_MEDIUM, if on { th.grey(24u8) } else { th.grey(205u8) })))
+    }
+}
+
+/// Splits labels into rows of chips that fit the width: [first, past the last] for each row.
+fn wrap(labels: Vec<str>, room: f32) -> Vec<(u64, u64)> {
+    let rows: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < labels.len() {
+        let start = i
+        let used: f32 = 0.0
+        while i < labels.len() {
+            let cw = 26.0 + labels[i].len().to_f32() * 7.2
+            if i > start && used + cw > room { break }
+            used += cw + 8.0
+            i += 1
+        }
+        rows.push((start, i))
+    }
+    rows
+}
+
+fn wide_button(th: Look, mut v: ui.View<Msg>, key: str, label: str, strong: bool, move msg: Msg) {
+    let look = v.style(ui.Style { radius: 9.0, pad: ui.Insets.xy(16.0, 0.0), bg: .Some(if strong { th.accent() } else { th.grey(44u8) }), hover_bg: .Some(if strong { th.hover() } else { th.grey(60u8) }) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center, justify: .Center, style: look }) { mut v =>
+        v.on_click(move msg)
+        v.text("t", label, v.style(ink(13.0, ui.FACE_MEDIUM, if strong { th.grey(24u8) } else { th.grey(225u8) })))
+    }
+}
+
+fn message(th: Look, mut v: ui.View<Msg>, title: str, help: str) {
+    v.col("message", ui.Box { h: .Fixed(260.0), align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+        v.text("t", title, v.style(ink(16.0, ui.FACE_MEDIUM, th.grey(220u8))))
+        if help.len() > 0 { v.text("h", help, v.style(ink(13.0, ui.FACE_REGULAR, th.grey(150u8)))) }
+    }
+}
+
+fn input(th: Look, mut v: ui.View<Msg>, key: str, symbol: str, hint: str, value: str, send: |move str| -> Msg) {
+    let look = v.style(ui.Style { radius: 9.0, bg: .Some(th.grey(34u8)), border_w: 1.0, border: .Some(th.grey(52u8)), pad: ui.Insets.xy(12.0, 0.0) })
+    v.row(key, ui.Box { h: .Fixed(38.0), align: .Center, gap: 8.0, style: look }) { mut v =>
+        v.system_symbol("i", symbol, 16.0, 13.0, 1u8, .Color { color: th.grey(140u8) })
+        let field = v.style(ui.Style { bg: .Some(ui.Color.clear()), caret_ink: .Some(th.accent()), pad: ui.Insets.xy(2.0, 8.0), ..ink(14.0, ui.FACE_REGULAR, if value.len() == 0 { th.grey(130u8) } else { th.grey(240u8) }) })
+        v.field("f", hint, value, ui.FieldSpec { h: .Fixed(36.0), style: field }, send)
+    }
+}
+
+fn draw_home(s: App, mut v: ui.View<Msg>) {
+    let room = s.w - SIDE - 48.0
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 0.0 } })
+    // Room for seven menus and "Clear".
+    let mw = std.f32.min(140.0, ((room - 7.0 * 8.0 - 56.0) / 7.0).floor())
+    v.stack("page", ui.Box { h: .Fill }) { mut v =>
+        draw_titles(s, room, mw, pad, mut v)
+        if s.menu > 0 { draw_menu(s, if s.menu == LISTS { s.list } else { s.picks[s.menu] }, (if s.menu > AGE && s.tmdb_key.len() == 0 { s.menu - 2 } else { s.menu - 1 }).to_f32() * (mw + 8.0), 108.0, 156.0, 10, mut v) }
+    }
+}
+
+/// A button that opens menu `n`.
+fn pill(th: Look, mut v: ui.View<Msg>, n: u64, label: str, w: f32, color: ui.Color, open: bool) {
+    // In a small window the words need the room more than the arrow does.
+    let arrow = w >= 100.0
+    let look = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(if arrow { 10.0 } else { 7.0 }, 0.0), bg: .Some(if open { th.grey(58u8) } else { th.grey(32u8) }), hover_bg: .Some(th.grey(50u8)) })
+    v.row_ix(n, ui.Box { w: .Fixed(w), h: .Fixed(30.0), align: .Center, style: look }) { mut v =>
+        v.on_click(.Menu(n))
+        v.col("w", ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("t", cut(label, (if arrow { (w - 34.0) / 6.8 } else { (w - 14.0) / 7.4 }).to_u64()), v.style(ink(12.5, ui.FACE_MEDIUM, color))) }
+        if arrow { v.system_symbol("i", "chevron.down", 10.0, 9.0, 1u8, .Color { color: th.grey(130u8) }) }
+    }
+}
+
+/// The row of menus. Each shows its name until something is picked in it.
+fn draw_menus(s: App, mw: f32, mut v: ui.View<Msg>) {
+    let th = s.look()
+    v.row("menus", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        for n in LISTS..SORT + 1 {
+            if n == AGE && s.tmdb_key.len() == 0 { continue }
+            let at = if n == LISTS { s.list } else { s.picks[n] }
+            let on = n != LISTS && at > 0
+            let names = s.choices(n)
+            let label = if n == LISTS && s.query.trim().len() > 0 { "Search results" } else if (on || n == LISTS) && at < names.len() { names[at].clone() } else { MENUS[n].clone() }
+            pill(th, mut v, n, label, mw, if on { th.accent() } else if n == LISTS { th.grey(240u8) } else { th.grey(170u8) }, s.menu == n)
+        }
+        if s.filtering() || s.picks[SORT] > 0 {
+            let plain = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: .Some(th.grey(38u8)) })
+            v.row("clear", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, style: plain }) { mut v => v.on_click(.NoFilter); v.text("t", "Clear", v.style(ink(12.5, ui.FACE_MEDIUM, th.grey(150u8)))) }
+        }
+    }
+}
+
+/// The open menu, floating over the page. A click anywhere else closes it.
+fn draw_menu(s: App, now: u64, x: f32, top: f32, cell: f32, longest: u64, mut v: ui.View<Msg>) {
+    let th = s.look()
+    let names = s.choices(s.menu)
+    let cols = std.num.max<u64>((names.len() + longest - 1) / longest, 1)
+    let tall = std.num.max<u64>((names.len() + cols - 1) / cols, 1)
+    let wide = cols.to_f32() * cell + 12.0
+    let left = std.f32.max(std.f32.min(x, s.w - SIDE - 48.0 - wide), 0.0)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Menu(0))
+    v.stack("over", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.rect("away", ui.Box.fill())
+        v.on_click(.Menu(0))
+        v.col("place", ui.Box { pad: ui.Insets { left: 24.0 + left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let look = v.style(ui.Style { radius: 12.0, bg: .Some(th.grey(40u8)), border: .Some(th.grey(62u8)), border_w: 1.0, shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.5, pad: ui.Insets.xy(6.0, 6.0) })
+            v.row("menu", ui.Box { w: .Fixed(wide), h: .Hug, style: look }) { mut v =>
+                for c in 0..cols {
+                    v.col_ix(c, ui.Box { w: .Fixed(cell), h: .Hug }) { mut v =>
+                        for i in c * tall..std.num.min<u64>((c + 1) * tall, names.len()) {
+                            let row = v.style(ui.Style { radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), hover_bg: .Some(th.grey(60u8)) })
+                            v.row_ix(i, ui.Box { h: .Fixed(30.0), align: .Center, style: row }) { mut v =>
+                                v.on_click(.Pick(i))
+                                v.col("w", ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("t", cut(names[i], ((cell - 30.0) / 7.0).to_u64()), v.style(ink(13.0, ui.FACE_REGULAR, if i == now { th.accent() } else { th.grey(225u8) }))) }
+                                if i == now { v.system_symbol("i", "checkmark", 12.0, 10.0, 1u8, .Color { color: th.accent() }) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_titles(s: App, room: f32, mw: f32, pad: ui.StyleId, mut v: ui.View<Msg>) {
+    let th = s.look()
+    v.col("home", ui.Box { h: .Fill, gap: 14.0, style: pad }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            input(th, mut v, "find", "magnifyingglass", if s.kind == 0 { "Search movies" } else { "Search shows" }, s.query, { move t => Msg.Query(move t) })
+            for k in 0..2u64 { chip(th, mut v, k, KINDS[k].1, s.kind == k, .Kind(k)) }
+        }
+        draw_menus(s, mw, mut v)
+        // A new list or order gets a new key, so it always starts at the top.
+        v.scroll("grid${s.list_gen}-${s.picks[RATING]}-${s.picks[AGE]}-${s.picks[SORT]}", ui.Box { h: .Fill, gap: 20.0 }) { mut v =>
+            if s.query.trim().len() == 0 && !s.filtering() { draw_continue(s, mut v) }
+            let shown = s.shown()
+            if shown.len() == 0 {
+                if s.list_waiting > 0 || s.search_at > 0 || s.wants_more() || (s.picks[AGE] > 0 && s.ages_waiting > 0) { message(th, mut v, "Loading…", "") }
+                else if s.list_failed { message(th, mut v, "Couldn't load this list", "Check your internet, then try again"); wide_button(th, mut v, "retry", "Try again", true, .Retry) }
+                else if s.filtering() { message(th, mut v, "Nothing matches your filter", "Try another list, or clear the filter"); wide_button(th, mut v, "clear", "Clear the filter", true, .NoFilter) }
+                else { message(th, mut v, "Nothing found", "Try another name, or switch between Movies and Shows") }
+            }
+            let cols = std.num.max<u64>(((room + 16.0) / 168.0).to_u64(), 2)
+            let cw = ((room - (cols - 1).to_f32() * 16.0) / cols.to_f32()).floor()
+            let rows = (shown.len() + cols - 1) / cols
+            for r in 0..rows {
+                v.row_ix(r, ui.Box { gap: 16.0 }) { mut v =>
+                    for c in 0..cols { let at = r * cols + c; if at < shown.len() { let i = shown[at]; draw_card(i, s.items[i], pic_at(s.pics, s.items[i].pic), cw, .Show(i), th, mut v) } }
+                }
+            }
+            if s.items.len() > 0 && !s.list_end && s.items.len() < MOST_ITEMS {
+                v.row("more", ui.Box { h: .Fixed(64.0), justify: .Center }) { mut v => wide_button(th, mut v, "b", if s.list_waiting > 0 { "Loading…" } else { "Load more" }, false, .More) }
+            }
+            v.rect("end", ui.Box { h: .Fixed(8.0) })
+        }
+    }
+}
+
+fn draw_continue(s: App, mut v: ui.View<Msg>) {
+    let th = s.look()
+    let active: u64 = 0
+    for e in s.seen { if e.going() && active < 12 { active += 1 } }
+    if active == 0 { return }
+    let room = s.w - SIDE - 48.0
+    let gap = 16.0
+    let cols = std.num.max<u64>(std.num.min<u64>(((room + gap) / (140.0 + gap)).to_u64(), 12), 1)
+    let cw = ((room - (cols - 1).to_f32() * gap) / cols.to_f32()).floor()
+    v.col("continue", ui.Box { gap: 10.0 }) { mut v =>
+        heading(th, mut v, "h", "Continue watching")
+        v.row_ix(0, ui.Box { gap: 16.0 }) { mut v =>
+            let n: u64 = 0
+            for idx in 0..s.seen.len() {
+                if s.seen[idx].going() && n < cols {
+                    draw_continue_card(s, idx, n, cw, mut v)
+                    n += 1
+                }
+            }
+        }
+    }
+}
+
+fn draw_continue_card(s: App, idx: u64, i: u64, w: f32, mut v: ui.View<Msg>) {
+    let th = s.look()
+    let e = s.seen[idx]
+    let poster = v.style(ui.Style { radius: 10.0, bg: .Some(th.grey(36u8)), clip_children: true, hover_opacity: .Some(0.85) })
+    let ph = (w * 1.5).floor()
+    let im = s.seen_img(e.id)
+    let frac = if e.length > 0.0 { std.num.clamp<f64>(e.at / e.length, 0.0, 1.0) } else { 0.0 }
+    let aw = w * frac.to_f32()
+    v.col_ix(i, ui.Box { w: .Fixed(w), gap: 4.0 }) { mut v =>
+        v.stack("poster", ui.Box { w: .Fixed(w), h: .Fixed(ph), style: poster }) { mut v =>
+            v.on_click(.Resume(e.id.clone()))
+            if !im.is_none() { v.image_styled("p", ui.Size { w, h: ph }, im, poster) }
+        }
+        v.row_ix(9000 + i, ui.Box { w: .Fixed(w), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(th.grey(60u8)) }) }) { mut v =>
+            if aw > 0.5 { v.rect("a", ui.Box { w: .Fixed(aw), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(th.accent()) }) }) }
+        }
+        v.row("info", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+            v.col("words", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                v.on_click(.Resume(e.id.clone()))
+                v.text("name", cut(e.name, ((w - 26.0) / 7.0).to_u64()), v.style(ink(12.0, ui.FACE_MEDIUM, th.grey(235u8))))
+                if e.kind == "series" && e.episode_name.len() > 0 { v.text("ep", cut(e.episode_name, ((w - 26.0) / 6.2).to_u64()), v.style(ink(11.0, ui.FACE_REGULAR, th.grey(155u8)))) }
+            }
+            v.row("x", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, bg: .Some(th.grey(34u8)), hover_bg: .Some(th.grey(54u8)) }) }) { mut v =>
+                v.on_click(.HideSeen(e.id.clone()))
+                v.text("t", "×", v.style(ink(13.0, ui.FACE_MEDIUM, th.grey(200u8))))
+            }
+        }
+    }
+}
+
+fn draw_my_list(s: App, mut v: ui.View<Msg>) {
+    let th = s.look()
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 0.0 } })
+    v.col("mylist", ui.Box { h: .Fill, gap: 14.0, style: pad }) { mut v =>
+        page_name(th, mut v, "My list")
+        if s.my_list.len() == 0 {
+            message(th, mut v, "Nothing saved yet", "Press Save on a title to add it here")
+        } else {
+            v.scroll("my_grid", ui.Box { h: .Fill, gap: 20.0 }) { mut v =>
+                let room = s.w - SIDE - 48.0
+                let cols = std.num.max<u64>(((room + 16.0) / 168.0).to_u64(), 2)
+                let cw = ((room - (cols - 1).to_f32() * 16.0) / cols.to_f32()).floor()
+                let rows = (s.my_list.len() + cols - 1) / cols
+                for r in 0..rows {
+                    v.row_ix(r, ui.Box { gap: 16.0 }) { mut v =>
+                        for c in 0..cols {
+                            let i = r * cols + c
+                            if i < s.my_list.len() { draw_card(i, s.my_list[i], pic_at(s.my_pics, i), cw, .ShowMy(i), th, mut v) }
+                        }
+                    }
+                }
+                v.rect("end", ui.Box { h: .Fixed(8.0) })
+            }
+        }
+    }
+}
+
+const ROW: f32 = 54.0
+
+fn setting(th: Look, mut v: ui.View<Msg>, ix: u64, name: str, body: |mut ui.View<Msg>| -> ()) {
+    let look = v.style(ui.Style { radius: 10.0, pad: ui.Insets.xy(16.0, 0.0), bg: .Some(th.grey(26u8)) })
+    v.row_ix(ix, ui.Box { h: .Fixed(ROW), align: .Center, gap: 8.0, style: look }) { mut v =>
+        v.col("name", ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("n", name, v.style(ink(14.0, ui.FACE_REGULAR, th.grey(230u8)))) }
+        body(mut v)
+    }
+}
+
+/// Every page's name sits in the same place, and stays there while the page scrolls.
+fn page_name(th: Look, mut v: ui.View<Msg>, name: str) {
+    v.row("top", ui.Box { h: .Fixed(36.0), align: .Center }) { mut v => v.text("h", name, v.style(ink(24.0, ui.FACE_SEMIBOLD, th.grey(245u8)))) }
+}
+
+fn draw_key(s: App, mut v: ui.View<Msg>) {
+    let th = s.look()
+    if s.tmdb_key.len() > 0 {
+        v.text("have", "Added", v.style(ink(13.0, ui.FACE_MEDIUM, th.grey(150u8))))
+        wide_button(th, mut v, "drop", if s.key_ask { "Remove for sure?" } else { "Remove" }, false, .DropKey)
+        return
+    }
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .AddKey)
+    wide_button(th, mut v, "get", "Get a free key", false, .KeySite)
+    v.col("in", ui.Box { w: .Fixed(250.0), h: .Hug }) { mut v => input(th, mut v, "key", "key", "Paste it here", s.key_text, { move t => Msg.KeyText(move t) }) }
+    wide_button(th, mut v, "add", "Add", true, .AddKey)
+}
+
+/// The wording TMDB and IMDb ask for.
+const CREDITS: str = "This product uses the TMDB API but is not endorsed or certified by TMDB. Information courtesy of IMDb (https://www.imdb.com). Used with permission."
+
+fn draw_settings(s: App, mut v: ui.View<Msg>) {
+    let th = s.look()
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 0.0 } })
+    let st = s.settings
+    let sound: u64 = 0
+    let subs: u64 = 0
+    for i in 0..LANGS.len() { if LANGS[i].0 == st.sound { sound = i + 1 }; if LANGS[i].0 == st.lang { subs = i } }
+    v.stack("page", ui.Box { h: .Fill }) { mut v =>
+        v.col("settings", ui.Box { h: .Fill, gap: 14.0, style: pad }) { mut v =>
+            page_name(th, mut v, "Settings")
+            v.scroll("rows", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+                setting(th, mut v, 0, "Subtitle language") { mut v => pill(th, mut v, SUB_LANG, lang_name(st.lang), 150.0, th.grey(230u8), s.menu == SUB_LANG) }
+                setting(th, mut v, 1, "Sound language") { mut v => pill(th, mut v, SOUND_LANG, if sound == 0 { "As it comes" } else { lang_name(st.sound) }, 150.0, th.grey(230u8), s.menu == SOUND_LANG) }
+                setting(th, mut v, 2, "Subtitles") { mut v => chip(th, mut v, 0, "On", st.subs, .SubsOn(true)); chip(th, mut v, 1, "Off", !st.subs, .SubsOn(false)) }
+                setting(th, mut v, 3, "Subtitle size") { mut v =>
+                    button(th, mut v, "less", "minus", .Size(0 - 10))
+                    v.text_box("v", "${st.size}%", .Fixed(48.0), .Hug, v.style(ui.Style { text_align: .Some(ui.TextAlign.Center), ..ink(13.0, ui.FACE_MEDIUM, th.grey(230u8)) }))
+                    button(th, mut v, "more", "plus", .Size(10))
+                }
+                setting(th, mut v, 4, "Play the next episode by itself") { mut v => chip(th, mut v, 0, "On", st.auto_next, .AutoNext(true)); chip(th, mut v, 1, "Off", !st.auto_next, .AutoNext(false)) }
+                setting(th, mut v, 5, "Open Home on") { mut v => chip(th, mut v, 0, "Movies", !st.shows, .HomeOn(false)); chip(th, mut v, 1, "Shows", st.shows, .HomeOn(true)) }
+                setting(th, mut v, 8, "Theme") { mut v => for i in 0..THEMES.len() { chip(th, mut v, i, THEMES[i].0, st.theme == i, .Theme(i)) } }
+                let keyed = s.tmdb_key.len() > 0
+                setting(th, mut v, 6, "Film information") { mut v => chip(th, mut v, 0, "Cinemeta", !st.tmdb, .Info(false)); chip(th, mut v, 1, "TMDB", st.tmdb, .Info(true)) }
+                setting(th, mut v, 7, "TMDB key") { mut v => draw_key(s, mut v) }
+                let help = if s.key_note.len() > 0 { s.key_note.clone() }
+                    else if st.tmdb { "Lists, search and film pages come from TMDB." }
+                    else if s.backup { "Cinemeta isn't answering, so TMDB is filling in." }
+                    else if keyed { "Lists, search and film pages come from Cinemeta. If it stops answering, TMDB takes over by itself." }
+                    else { "Lists, search and film pages come from Cinemeta. Add a free TMDB key and it takes over whenever Cinemeta is down. It also adds age ratings." }
+                v.col("help", ui.Box { h: .Hug, style: v.style(ui.Style { pad: ui.Insets.xy(16.0, 6.0) }) }) { mut v => v.text_box("t", help, .Fill, .Hug, v.style(ink(12.5, ui.FACE_REGULAR, if s.key_note.len() > 0 { th.accent() } else { th.grey(150u8) }))) }
+                v.col("credits", ui.Box { h: .Hug, style: v.style(ui.Style { pad: ui.Insets.xy(16.0, 6.0) }) }) { mut v => v.text_box("t", CREDITS, .Fill, .Hug, v.style(ink(12.0, ui.FACE_REGULAR, th.grey(120u8)))) }
+                v.rect("end", ui.Box { h: .Fixed(8.0) })
+            }
+        }
+        if s.menu == SUB_LANG { draw_menu(s, subs, 9999.0, 118.0, 128.0, 8, mut v) }
+        if s.menu == SOUND_LANG { draw_menu(s, sound, 9999.0, 118.0 + ROW + 4.0, 128.0, 8, mut v) }
+    }
+}
+
+/// When something was watched, compared with today.
+fn day_name(when: u64, now: u64) -> str {
+    let ago = if now / 86400 > when / 86400 { now / 86400 - when / 86400 } else { 0 }
+    if when == 0 { "Earlier" } else if ago == 0 { "Today" } else if ago == 1 { "Yesterday" } else if ago < 7 { "This week" } else if ago < 31 { "This month" } else { "Earlier" }
+}
+
+fn seen_note(e: Seen) -> str {
+    let mins = if e.length > e.at { ((e.length - e.at) / 60.0).to_u64() + 1 } else { 0 }
+    let left = if e.done { "Watched" } else if e.at < 1.0 || mins == 0 { if e.kind == "series" { "Up next" } else { "Not finished" } } else if mins >= 60 { "${mins / 60} h ${mins % 60} min left" } else { "$mins min left" }
+    if e.kind == "series" && e.episode_name.len() > 0 { "${cut(e.episode_name, 44)}  ·  $left" } else if e.kind == "file" { "File on this Mac  ·  $left" } else { left }
+}
+
+fn draw_history(s: App, mut v: ui.View<Msg>) {
+    let th = s.look()
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 0.0 } })
+    v.col("history", ui.Box { h: .Fill, gap: 14.0, style: pad }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(36.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.col("title", ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("h", "History", v.style(ink(24.0, ui.FACE_SEMIBOLD, th.grey(245u8)))) }
+            if s.ask_clear {
+                v.text("q", "Forget everything you've watched, and your stats?", v.style(ink(13.0, ui.FACE_REGULAR, th.grey(190u8))))
+                wide_button(th, mut v, "yes", "Clear", true, .ClearSeen)
+                wide_button(th, mut v, "no", "Cancel", false, .AskClear(false))
+            } else if s.seen.len() > 0 { wide_button(th, mut v, "clear", "Clear history", false, .AskClear(true)) }
+        }
+        if s.seen.len() == 0 { message(th, mut v, "Nothing watched yet", "Everything you play shows up here") } else {
+            v.scroll("rows", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+                let day = ""
+                for i in 0..s.seen.len() {
+                    let d = day_name(s.seen[i].when, s.now)
+                    if d != day {
+                        v.row_ix(1000 + i, ui.Box { h: .Fixed(30.0), align: .Center }) { mut v => v.text("d", d, v.style(ink(13.0, ui.FACE_MEDIUM, th.grey(150u8)))) }
+                        day = d.clone()
+                    }
+                    draw_seen_row(s, i, mut v)
+                }
+                v.rect("end", ui.Box { h: .Fixed(8.0) })
+            }
+        }
+    }
+}
+
+fn draw_files(s: App, mut v: ui.View<Msg>) {
+    let th = s.look()
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 0.0 } })
+    v.col("files", ui.Box { h: .Fill, gap: 14.0, style: pad }) { mut v =>
+        page_name(th, mut v, "Open file")
+        v.scroll("rows", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+            let look = v.style(ui.Style { radius: 14.0, bg: .Some(th.grey(24u8)), border: .Some(th.grey(48u8)), border_w: 1.0 })
+            v.col("choose", ui.Box { h: .Fixed(250.0), align: .Center, justify: .Center, gap: 12.0, style: look }) { mut v =>
+                v.system_symbol("i", "film.stack", 44.0, 34.0, 1u8, .Color { color: th.accent() })
+                v.text("t", "Play a film from this Mac", v.style(ink(17.0, ui.FACE_MEDIUM, th.grey(235u8))))
+                v.text("d", "Drop it anywhere in this window, or choose it yourself", v.style(ink(13.0, ui.FACE_REGULAR, th.grey(150u8))))
+                wide_button(th, mut v, "b", "Choose a file", true, .Open)
+            }
+            let any = false
+            for i in 0..s.seen.len() {
+                if s.seen[i].kind != "file" { continue }
+                if !any { heading(th, mut v, "r", "Played before"); any = true }
+                draw_seen_row(s, i, mut v)
+            }
+            v.rect("end", ui.Box { h: .Fixed(8.0) })
+        }
+    }
+}
+
+fn draw_seen_row(s: App, i: u64, mut v: ui.View<Msg>) {
+    let th = s.look()
+    let e = s.seen[i]
+    let look = v.style(ui.Style { radius: 10.0, pad: ui.Insets.xy(8.0, 0.0), bg: .Some(th.grey(26u8)), hover_bg: .Some(th.grey(36u8)) })
+    v.row_ix(i, ui.Box { h: .Fixed(70.0), align: .Center, gap: 8.0, style: look }) { mut v =>
+        v.row("open", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 14.0 }) { mut v =>
+            v.on_click(.Resume(e.id.clone()))
+            let frame = v.style(ui.Style { radius: 5.0, bg: .Some(th.grey(44u8)), clip_children: true })
+            let im = s.seen_img(e.id)
+            v.row("pic", ui.Box { w: .Fixed(36.0), h: .Fixed(54.0), align: .Center, justify: .Center, style: frame }) { mut v =>
+                if !im.is_none() { v.image_styled("p", ui.Size { w: 36.0, h: 54.0 }, im, frame) } else { v.system_symbol("i", "film", 18.0, 14.0, 1u8, .Color { color: th.grey(110u8) }) }
+            }
+            v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                let room = s.w - SIDE - 170.0
+                v.text("name", cut(e.name, (room / 7.6).to_u64()), v.style(ink(14.0, ui.FACE_MEDIUM, th.grey(235u8))))
+                v.text("note", cut(seen_note(e), (room / 6.4).to_u64()), v.style(ink(12.0, ui.FACE_REGULAR, th.grey(150u8))))
+            }
+        }
+        v.row("x", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 7.0, hover_bg: .Some(th.grey(60u8)) }) }) { mut v =>
+            v.on_click(.RemoveSeen(e.id.clone()))
+            v.text("t", "×", v.style(ink(15.0, ui.FACE_MEDIUM, th.grey(170u8))))
+        }
+    }
+}
+
+/// A poster, or our own card when there is none. `missing` is false while it may still arrive.
+fn picture(im: ui.ImageId, name: str, missing: bool, w: f32, th: Look, mut v: ui.View<Msg>) {
+    let look = v.style(ui.Style { radius: 10.0, bg: .Some(th.grey(36u8)), clip_children: true })
+    let h = (w * 1.5).floor()
+    v.stack("pic", ui.Box { w: .Fixed(w), h: .Fixed(h), style: look }) { mut v =>
+        if !im.is_none() { v.image_styled("p", ui.Size { w, h }, im, look) }
+        else if missing {
+            let pad = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+            v.col("none", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center, gap: 10.0, style: pad }) { mut v =>
+                v.system_symbol("i", "film", 34.0, 28.0, 1u8, .Color { color: th.accent() })
+                v.text_box("n", cut(name, 60), .Hug, .Hug, v.style(ui.Style { text_align: .Some(ui.TextAlign.Center), ..ink(14.0, ui.FACE_SEMIBOLD, th.grey(225u8)) }))
+                v.text("t", "No poster", v.style(ink(11.0, ui.FACE_REGULAR, th.grey(140u8))))
+            }
+        }
+    }
+}
+fn pic_at(pics: Vec<ui.ImageId>, i: u64) -> ui.ImageId { if i < pics.len() { pics[i] } else { ui.ImageId.none() } }
+
+fn draw_card(i: u64, it: Item, im: ui.ImageId, w: f32, move msg: Msg, th: Look, mut v: ui.View<Msg>) {
+    let look = v.style(ui.Style { radius: 10.0, hover_opacity: .Some(0.8) })
+    v.col_ix(i, ui.Box { w: .Fixed(w), gap: 4.0, style: look }) { mut v =>
+        v.on_click(move msg)
+        picture(im, it.name, it.poster.len() == 0, w, th, mut v)
+        v.text("name", cut(it.name, (w / 7.6).to_u64()), v.style(ui.Style { pad: ui.Insets { left: 2.0, top: 4.0, right: 0.0, bottom: 0.0 }, ..ink(13.0, ui.FACE_MEDIUM, th.grey(235u8)) }))
+        let small = "${it.year}${if it.rating.len() > 0 { "   ★ ${it.rating}" } else { "" }}${if it.age.len() > 0 { "   ${it.age}" } else { "" }}"
+        v.text("year", small, v.style(ui.Style { pad: ui.Insets { left: 2.0, top: 0.0, right: 0.0, bottom: 0.0 }, ..ink(12.0, ui.FACE_REGULAR, th.grey(145u8)) }))
+    }
+}
+
+fn draw_details(s: App, mut v: ui.View<Msg>) {
+    let th = s.look()
+    let it = s.open
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 0.0 } })
+    v.col("details", ui.Box { h: .Fill, gap: 16.0, style: pad }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
+        v.row("topbar", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            wide_button(th, mut v, "back", "‹  Back", false, .Back)
+            let saved = s.in_list(it.id)
+            wide_button(th, mut v, "save", if saved { "Saved" } else { "Save" }, saved, .ToggleSave)
+        }
+        // Picking an episode starts the page at the top again, where its streams are.
+        v.scroll("page${it.id}${s.episode}", ui.Box { h: .Fill, gap: 20.0 }) { mut v =>
+            v.row("head", ui.Box { gap: 24.0 }) { mut v =>
+                let answered = s.open_pic.id == it.id
+                picture(if answered { s.open_pic.im } else { ui.ImageId.none() }, it.name, answered || !is_web(it.poster), 180.0, th, mut v)
+                v.col("words", ui.Box { gap: 10.0 }) { mut v =>
+                    v.text_box("name", it.name, .Fill, .Hug, v.style(ink(26.0, ui.FACE_SEMIBOLD, th.grey(245u8))))
+                    let facts = it.year.clone()
+                    if it.runtime.len() > 0 { facts = "$facts   ·   ${it.runtime}" }
+                    if it.genres.len() > 0 { facts = "$facts   ·   ${it.genres}" }
+                    if it.rating.len() > 0 { facts = "$facts   ·   ★ ${it.rating}" }
+                    for a in s.ages { if a.0 == it.id && a.1.len() > 0 { facts = "$facts   ·   ${a.1}" } }
+                    v.text_box("facts", facts, .Fill, .Hug, v.style(ink(13.0, ui.FACE_REGULAR, th.grey(165u8))))
+                    v.text_box("about", cut(it.about, 420), .Fill, .Hug, v.style(ink(14.0, ui.FACE_REGULAR, th.grey(210u8))))
+                }
+            }
+            if s.start_at >= 30.0 {
+                v.row("carry", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    v.text("t", "Carries on from ${clock(s.start_at)}", v.style(ink(13.0, ui.FACE_MEDIUM, th.accent())))
+                    wide_button(th, mut v, "again", "Start again", false, .StartAgain)
+                }
+            }
+            if s.episode.len() > 0 { draw_streams(s, mut v) }
+            if it.kind != "movie" { draw_episodes(s, mut v) }
+            v.rect("end", ui.Box { h: .Fixed(24.0) })
+        }
+    }
+}
+
+fn heading(th: Look, mut v: ui.View<Msg>, key: str, text: str) { v.text(key, text, v.style(ink(16.0, ui.FACE_SEMIBOLD, th.grey(240u8)))) }
+
+fn draw_episodes(s: App, mut v: ui.View<Msg>) {
+    let th = s.look()
+    v.col("episodes", ui.Box { gap: 8.0 }) { mut v =>
+        heading(th, mut v, "h", if s.details_waiting { "Loading episodes…" } else if s.episodes.len() == 0 { "No episodes listed" } else { "Episodes" })
+        v.row("seasons", ui.Box { gap: 8.0 }) { mut v =>
+            let last: i64 = 0 - 1
+            let shown: u64 = 0
+            for e in s.episodes { if e.season != last && shown < 14 { last = e.season; shown += 1; chip(th, mut v, shown, if e.season == 0 { "Extras" } else { "Season ${e.season}" }, s.season == e.season, .Season(e.season)) } }
+        }
+        for i in 0..s.episodes.len() {
+            let e = s.episodes[i]
+            if e.season != s.season { continue }
+            let on = e.id == s.episode
+            let look = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(12.0, 0.0), bg: .Some(if on { th.grey(52u8) } else { th.grey(26u8) }), hover_bg: .Some(th.grey(46u8)) })
+            v.row_ix(1000 + i, ui.Box { h: .Fixed(38.0), align: .Center, gap: 12.0, style: look }) { mut v =>
+                v.on_click(.Episode(i))
+                v.text("n", "${e.number}", v.style(ink(13.0, ui.FACE_TABULAR_MONO, th.grey(140u8))))
+                v.text("t", cut(e.name, 70), v.style(ink(13.0, ui.FACE_MEDIUM, if on { th.accent() } else { th.grey(225u8) })))
+                if has(s.watched, e.id) { v.text("tick", "✓", v.style(ink(13.0, ui.FACE_MEDIUM, th.accent()))) }
+                v.space()
+                v.text("d", e.date, v.style(ink(12.0, ui.FACE_REGULAR, th.grey(130u8))))
+            }
+        }
+    }
+}
+
+fn draw_streams(s: App, mut v: ui.View<Msg>) {
+    let th = s.look()
+    v.col("streams", ui.Box { gap: 8.0 }) { mut v =>
+        heading(th, mut v, "h", if s.episode_name.len() > 0 { "Watch ${s.episode_name}" } else { "Watch" })
+        if s.note.len() > 0 { v.text_box("note", s.note, .Fill, .Hug, v.style(ink(13.0, ui.FACE_MEDIUM, th.accent()))) }
+        let playable: u64 = 0
+        for x in s.streams { if x.url.len() > 0 { playable += 1 } }
+        let help = if s.streams_asked == 0 { "None of your plugins supply streams yet. Add one in Plugins." }
+            else if s.streams_waiting > 0 { "Asking your plugins…" }
+            else if s.streams.len() == 0 { "Your plugins have no streams for this one." }
+            else if playable == 0 { "These are torrents, which Flickmoth can't play directly. Set up Real-Debrid on the plugin's website, then add the new link it gives you." }
+            else { "" }
+        if help.len() > 0 { v.text_box("help", help, .Fill, .Hug, v.style(ink(13.0, ui.FACE_REGULAR, th.grey(165u8)))) }
+        if s.streams_asked == 0 { wide_button(th, mut v, "go", "Open Plugins", true, .Go(.Plugins)) }
+        let count: [u64; 4] = [0; 4]
+        for x in s.streams { count[sharpness(x)] += 1 }
+        // The last filter used stays on, unless this title has nothing in it.
+        let sharp = if count[s.settings.sharp] > 0 { s.settings.sharp } else { 0 }
+        if s.streams.len() > 1 && count[0] < s.streams.len() {
+            v.row("sharp", ui.Box { gap: 8.0 }) { mut v =>
+                chip(th, mut v, 0, "All ${s.streams.len()}", sharp == 0, .Sharp(0))
+                for n in 1..4u64 { if count[n] > 0 { chip(th, mut v, n, "${if n == 1 { "4K" } else if n == 2 { "1080p" } else { "720p" }}  ${count[n]}", sharp == n, .Sharp(n)) } }
+            }
+        }
+        let fits: Vec<u64> = []
+        for i in 0..s.streams.len() { if sharp == 0 || sharpness(s.streams[i]) == sharp { fits.push(i) } }
+        for at in 0..if s.more_streams { fits.len() } else { std.num.min<u64>(fits.len(), FEW) } {
+            let i = fits[at]
+            let x = s.streams[i]
+            let ok = x.url.len() > 0
+            let look = v.style(ui.Style { radius: 10.0, pad: ui.Insets.xy(14.0, 0.0), bg: .Some(th.grey(28u8)), hover_bg: .Some(if ok { th.grey(48u8) } else { th.grey(28u8) }), opacity: if ok { 1.0 } else { 0.5 } })
+            v.row_ix(i, ui.Box { h: .Fixed(56.0), align: .Center, gap: 14.0, style: look }) { mut v =>
+                if ok { v.on_click(.Play(i)) }
+                v.system_symbol("i", if ok { "play.circle.fill" } else { "nosign" }, 24.0, 20.0, 1u8, .Color { color: if ok { th.accent() } else { th.grey(140u8) } })
+                v.col("t", ui.Box { gap: 3.0 }) { mut v =>
+                    v.text("n", cut(x.name, 60), v.style(ink(13.0, ui.FACE_MEDIUM, th.grey(235u8))))
+                    v.text("a", cut(x.about, ((s.w - SIDE - 270.0) / 6.6).to_u64()), v.style(ink(12.0, ui.FACE_REGULAR, th.grey(150u8))))
+                }
+                v.text("p", if ok { cut(x.plugin, 18) } else { x.note.clone() }, v.style(ink(12.0, ui.FACE_REGULAR, th.grey(150u8))))
+            }
+        }
+        if !s.more_streams && fits.len() > FEW { v.row("more", ui.Box { h: .Fixed(56.0), align: .Center, justify: .Center }) { mut v => wide_button(th, mut v, "b", "Show ${fits.len() - FEW} more", false, .MoreStreams) } }
+    }
+}
+
+fn draw_plugins(s: App, mut v: ui.View<Msg>) {
+    let th = s.look()
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 0.0 } })
+    v.col("plugins", ui.Box { h: .Fill, gap: 14.0, style: pad }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(36.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.col("title", ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("h", "Plugins", v.style(ink(24.0, ui.FACE_SEMIBOLD, th.grey(245u8)))) }
+            chip(th, mut v, 0, "Yours", !s.browsing, .Shop(false))
+            chip(th, mut v, 1, "Browse", s.browsing, .Shop(true))
+        }
+        if s.browsing { draw_shop(s, mut v) } else { draw_yours(s, mut v) }
+    }
+}
+
+fn draw_note(s: App, mut v: ui.View<Msg>) {
+    let th = s.look()
+    if s.link_note.len() > 0 { v.text_box("note", s.link_note, .Fill, .Hug, v.style(ink(13.0, ui.FACE_MEDIUM, th.accent()))) }
+    if s.setup_page.len() > 0 { wide_button(th, mut v, "setup", "Open its website", false, .Setup) }
+}
+
+/// A plugin's name, what it says about itself, and what it gives.
+fn plugin_words(th: Look, mut v: ui.View<Msg>, p: Plugin) {
+    v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+        v.text("n", cut(p.name, 50), v.style(ink(14.0, ui.FACE_SEMIBOLD, if p.off { th.grey(140u8) } else { th.grey(240u8) })))
+        if p.about.len() > 0 { v.text_box("a", cut(p.about, 150), .Fill, .Hug, v.style(ink(12.0, ui.FACE_REGULAR, th.grey(if p.off { 110u8 } else { 155u8 })))) }
+        let gives = ""
+        for (what, label) in [("lists", "Lists"), ("meta", "Details"), ("stream", "Streams"), ("subtitles", "Subtitles")] { if p.gives(what) { gives = "$gives${if gives.len() > 0 { "   ·   " } else { "" }}$label" } }
+        if gives.len() > 0 { v.text("g", gives, v.style(ink(12.0, ui.FACE_MEDIUM, if p.off { th.grey(110u8) } else { th.accent() }))) }
+    }
+}
+
+fn draw_yours(s: App, mut v: ui.View<Msg>) {
+    let th = s.look()
+    v.scroll("yours", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Add)
+        v.row("add", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            input(th, mut v, "link", "link", "Paste a plugin link made for Stremio", s.link, { move t => Msg.Link(move t) })
+            wide_button(th, mut v, "go", "Add", true, .Add)
+        }
+        draw_note(s, mut v)
+        if s.offer is .Some(p) {
+            let look = v.style(ui.Style { radius: 10.0, bg: .Some(th.grey(34u8)), border: .Some(th.accent()), border_w: 1.0, pad: ui.Insets.xy(16.0, 14.0) })
+            v.row("offer", ui.Box { align: .Center, gap: 8.0, style: look }) { mut v =>
+                plugin_words(th, mut v, p)
+                wide_button(th, mut v, "yes", "Add this plugin", true, .Accept(true))
+                wide_button(th, mut v, "no", "Cancel", false, .Accept(false))
+            }
+        }
+        for i in 0..s.plugins.len() {
+            let p = s.plugins[i]
+            let look = v.style(ui.Style { radius: 10.0, bg: .Some(th.grey(28u8)), pad: ui.Insets.xy(16.0, 14.0) })
+            v.row_ix(i, ui.Box { align: .Center, gap: 8.0, style: look }) { mut v =>
+                plugin_words(th, mut v, p)
+                let (word, color) = if p.off { ("Off", th.grey(120u8)) } else if p.state == .Down { ("Not answering", ui.Color.srgb(255u8, 120u8, 105u8, 1.0)) } else if p.state == .Checking { ("Checking…", th.grey(150u8)) } else { ("Working", ui.Color.srgb(110u8, 205u8, 130u8, 1.0)) }
+                v.text_box("state", word, .Fixed(92.0), .Hug, v.style(ui.Style { text_align: .Some(ui.TextAlign.Right), ..ink(12.0, ui.FACE_MEDIUM, color) }))
+                v.rect("gap", ui.Box { w: .Fixed(4.0), h: .Fixed(1.0) })
+                if p.page { wide_button(th, mut v, "site", "Configure", false, .Site(p.base.clone())) }
+                if i > 0 { wide_button(th, mut v, "switch", if p.off { "Turn on" } else { "Turn off" }, false, .Switch(i)) }
+                if i >= BUILT_IN { wide_button(th, mut v, "remove", if (s.removing ?? 999) == i { "Remove for sure?" } else { "Remove" }, false, .Remove(i)) }
+            }
+        }
+        v.rect("end", ui.Box { h: .Fixed(24.0) })
+    }
+}
+
+/// The plugins Stremio publishes: its own and the community's.
+fn draw_shop(s: App, mut v: ui.View<Msg>) {
+    let th = s.look()
+    v.row("find", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        input(th, mut v, "find", "magnifyingglass", "Search Stremio's official and community plugins", s.find, { move t => Msg.Find(move t) })
+        for n in 0..4u64 { chip(th, mut v, n, GIVES[n].1, s.give == n, .Give(n)) }
+    }
+    draw_note(s, mut v)
+    let shown = s.shop_shown()
+    if s.shop.len() == 0 {
+        if s.shop_left > 0 { message(th, mut v, "Loading…", "") } else { message(th, mut v, "Couldn't load the plugins", "Check your internet, then try again"); wide_button(th, mut v, "again", "Try again", true, .Shop(true)) }
+    } else if shown.len() == 0 { message(th, mut v, "Nothing found", "Try another name or kind") }
+    v.scroll("shop${s.give}", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        for i in shown {
+            let p = s.shop[i]
+            let look = v.style(ui.Style { radius: 10.0, bg: .Some(th.grey(28u8)), pad: ui.Insets.xy(16.0, 14.0) })
+            v.row_ix(i, ui.Box { align: .Center, gap: 16.0, style: look }) { mut v =>
+                plugin_words(th, mut v, p)
+                let have = false
+                for y in s.plugins { if y.id == p.id { have = true } }
+                if have { v.text("have", "Added", v.style(ink(13.0, ui.FACE_MEDIUM, th.grey(140u8)))) }
+                else if p.setup { wide_button(th, mut v, "set", "Set up", false, .Site(p.base.clone())) }
+                else { wide_button(th, mut v, "add", "Add", true, .AddFrom(i)) }
+            }
+        }
+        v.rect("end", ui.Box { h: .Fixed(24.0) })
+    }
+}
+
+fn draw_player(s: App, mut v: ui.View<Msg>) {
+    let th = s.look()
+    let none = ui.Mods {}
+    v.key(ui.KeyIn.Escape, none, .Escape)
+    v.key(ui.KeyIn.Space, none, .Pause)
+    v.key(ui.KeyIn.Right, none, .Skip(10.0))
+    v.key(ui.KeyIn.Left, none, .Skip(0.0 - 10.0))
+    v.key(ui.KeyIn.Up, none, .Volume(5.0))
+    v.key(ui.KeyIn.Down, none, .Volume(0.0 - 5.0))
+    v.key(ui.KeyIn.Char { ch: 'm' }, none, .Mute)
+    v.key(ui.KeyIn.Char { ch: 's' }, none, .Panel(.Subs))
+    v.key(ui.KeyIn.Char { ch: 'c' }, none, .Subtitles)
+    v.key(ui.KeyIn.Char { ch: 'a' }, none, .Panel(.Sound))
+    v.key(ui.KeyIn.Char { ch: 'g' }, none, .Delay(0 - 1))
+    v.key(ui.KeyIn.Char { ch: 'h' }, none, .Delay(1))
+    v.key(ui.KeyIn.Char { ch: '-' }, none, .Size(0 - 10))
+    v.key(ui.KeyIn.Char { ch: '=' }, none, .Size(10))
+    v.key(ui.KeyIn.Char { ch: 'f' }, none, .Full)
+    v.key(ui.KeyIn.Char { ch: 'N' }, none, .NextEp)
+    v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { shift: true }, .NextEp)
+    v.col("player", ui.Box { h: .Fill }) { mut v =>
+        v.row("stage", ui.Box { h: .Fill }) { mut v =>
+            v.col("film", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+                if !s.showing {
+                    v.text("t", cut(s.title, 70), v.style(ink(18.0, ui.FACE_MEDIUM, th.grey(235u8))))
+                    v.text("l", "Loading…", v.style(ink(13.0, ui.FACE_REGULAR, th.grey(150u8))))
+                }
+            }
+            if s.panel is .Subs { draw_subs_panel(s, mut v) }
+            else if s.panel is .Sound { draw_sound_panel(s, mut v) }
+        }
+        if s.bar { draw_bar(s, mut v) }
+    }
+}
+
+fn draw_subs_panel(s: App, mut v: ui.View<Msg>) {
+    let th = s.look()
+    let inner = PANEL - 32.0
+    let look = v.style(ui.Style { bg: .Some(th.grey(22u8)), pad: ui.Insets { left: 16.0, top: 16.0, right: 16.0, bottom: 16.0 } })
+    v.col("subs_panel", ui.Box { w: .Fixed(PANEL), h: .Fill, gap: 10.0, style: look }) { mut v =>
+        heading(th, mut v, "h", "Subtitles")
+        v.scroll("subs_scroll", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+            let all = s.sub_langs()
+            let cap: u64 = 8
+            let shown = if s.more_langs || all.len() <= cap { all.len() } else { cap }
+            let labels: Vec<str> = ["Off"]
+            for i in 0..shown { labels.push(lang_name(all[i].clone())) }
+            let more = all.len() > cap
+            if more { labels.push(if s.more_langs { "Less" } else { "More" }) }
+            let rows = wrap(labels, inner)
+            for r in 0..rows.len() {
+                let (a, b) = rows[r]
+                v.row_ix(r, ui.Box { gap: 6.0 }) { mut v =>
+                    for k in a..b {
+                        if k == 0 { chip(th, mut v, k, "Off", !s.settings.subs, .SubsOff) } else if k <= shown {
+                            let code = all[k - 1].clone()
+                            let on = s.settings.subs && lang_key(code) == lang_key(s.view_lang)
+                            chip(th, mut v, k, labels[k].clone(), on, .PickLang(code))
+                        } else {
+                            chip(th, mut v, k, labels[k].clone(), false, .MoreLangs)
+                        }
+                    }
+                }
+            }
+            v.col("versions", ui.Box { gap: 4.0 }) { mut v =>
+                let want = lang_key(s.view_lang)
+                let num: u64 = 0
+                for i in 0..s.tracks.len() {
+                    let t = s.tracks[i]
+                    if t.sound || lang_key(t.lang) != want { continue }
+                    num += 1
+                    let on = s.settings.subs && t.on
+                    let label = "${lang_name(want)} $num"
+                    let src = if t.plugin && t.title.len() > 0 { cut(t.title.clone(), 16) } else if t.plugin { "Plugin" } else { "In the film" }
+                    let rowlook = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(10.0, 0.0), bg: .Some(if on { th.grey(52u8) } else { th.grey(30u8) }), hover_bg: .Some(th.grey(42u8)) })
+                    v.row_ix(i, ui.Box { h: .Fixed(32.0), align: .Center, gap: 8.0, style: rowlook }) { mut v =>
+                        v.on_click(.PickSub(t.id))
+                        v.text("n", label, v.style(ink(13.0, ui.FACE_MEDIUM, if on { th.accent() } else { th.grey(225u8) })))
+                        v.space()
+                        v.text("src", src, v.style(ink(12.0, ui.FACE_REGULAR, if on { th.accent() } else { th.grey(150u8) })))
+                    }
+                }
+                for i in 0..s.plugin_subs.len() {
+                    let p = s.plugin_subs[i]
+                    if p.loaded || lang_key(p.lang) != want { continue }
+                    num += 1
+                    let label = "${lang_name(want)} $num"
+                    let src = cut(p.plugin.clone(), 16)
+                    let rowlook = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(10.0, 0.0), bg: .Some(th.grey(30u8)), hover_bg: .Some(th.grey(42u8)) })
+                    v.row_ix(1000 + i, ui.Box { h: .Fixed(32.0), align: .Center, gap: 8.0, style: rowlook }) { mut v =>
+                        v.on_click(.PickPluginSub(i))
+                        v.text("n", label, v.style(ink(13.0, ui.FACE_MEDIUM, th.grey(225u8))))
+                        v.space()
+                        v.text("src", src, v.style(ink(12.0, ui.FACE_REGULAR, th.grey(150u8))))
+                    }
+                }
+            }
+        }
+        let labelstyle = v.style(ink(13.0, ui.FACE_MEDIUM, th.grey(190u8)))
+        let valuestyle = v.style(ink(13.0, ui.FACE_TABULAR_MONO, th.grey(235u8)))
+        v.row("timing", ui.Box { h: .Fixed(32.0), align: .Center, gap: 6.0 }) { mut v =>
+            v.text("t", "Timing", labelstyle)
+            v.space()
+            button(th, mut v, "tm", "minus", .Delay(0 - 1))
+            v.text_box("v", "${tenths(s.delay)} s", .Fixed(52.0), .Hug, valuestyle)
+            button(th, mut v, "tp", "plus", .Delay(1))
+        }
+        v.row("size", ui.Box { h: .Fixed(32.0), align: .Center, gap: 6.0 }) { mut v =>
+            v.text("t", "Size", labelstyle)
+            v.space()
+            button(th, mut v, "sm", "minus", .Size(0 - 10))
+            v.text_box("v", "${s.settings.size}%", .Fixed(52.0), .Hug, valuestyle)
+            button(th, mut v, "sp", "plus", .Size(10))
+        }
+        v.row("height", ui.Box { h: .Fixed(32.0), align: .Center, gap: 6.0 }) { mut v =>
+            v.text("t", "Height", labelstyle)
+            v.space()
+            button(th, mut v, "hm", "minus", .Height(0 - 5))
+            v.text_box("v", "${s.settings.height}", .Fixed(52.0), .Hug, valuestyle)
+            button(th, mut v, "hp", "plus", .Height(5))
+        }
+    }
+}
+
+fn draw_sound_panel(s: App, mut v: ui.View<Msg>) {
+    let th = s.look()
+    let look = v.style(ui.Style { bg: .Some(th.grey(22u8)), pad: ui.Insets { left: 16.0, top: 16.0, right: 16.0, bottom: 16.0 } })
+    v.col("sound_panel", ui.Box { w: .Fixed(PANEL), h: .Fill, gap: 10.0, style: look }) { mut v =>
+        heading(th, mut v, "h", "Sound")
+        v.scroll("sound_list", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+            for i in 0..s.tracks.len() {
+                let t = s.tracks[i]
+                if !t.sound { continue }
+                let on = t.on
+                let label = if t.title.len() > 0 { "${lang_name(t.lang)}  ${t.title}" } else { lang_name(t.lang) }
+                let rowlook = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(10.0, 0.0), bg: .Some(if on { th.grey(52u8) } else { th.grey(30u8) }), hover_bg: .Some(th.grey(42u8)) })
+                v.row_ix(i, ui.Box { h: .Fixed(34.0), align: .Center, style: rowlook }) { mut v =>
+                    v.on_click(.PickSound(t.id))
+                    v.text("n", label, v.style(ink(13.0, ui.FACE_MEDIUM, if on { th.accent() } else { th.grey(225u8) })))
+                }
+            }
+        }
+    }
+}
+
+fn draw_bar(s: App, mut v: ui.View<Msg>) {
+    let th = s.look()
+    let look = v.style(ui.Style { bg: .Some(th.grey(24u8)), pad: ui.Insets.xy(16.0, 0.0) })
+    v.row("bar", ui.Box { h: .Fixed(BAR), align: .Center, gap: 8.0, style: look }) { mut v =>
+        button(th, mut v, "leave", "chevron.left", .Back)
+        button(th, mut v, "back", "gobackward.10", .Skip(0.0 - 10.0))
+        button(th, mut v, "play", if s.paused { "play.fill" } else { "pause.fill" }, .Pause)
+        button(th, mut v, "fwd", "goforward.10", .Skip(10.0))
+        let small = v.style(ink(12.0, ui.FACE_TABULAR_MONO, th.grey(200u8)))
+        v.text("now", if (s.waiting || s.next_wait) && s.showing { "Loading…" } else { clock(s.at) }, small)
+        let done = if s.length > 0.0 { s.at / s.length * 120.0 } else { 0.0 }
+        v.row("seek", ui.Box { h: .Fixed(24.0), align: .Center }) { mut v =>
+            for i in 0..120u64 {
+                v.row_ix(i, ui.Box { h: .Fixed(24.0), align: .Center }) { mut v =>
+                    v.on_click(.Jump(i.to_f64() / 120.0))
+                    v.rect("r", ui.Box { h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(if i.to_f64() < done { th.accent() } else { th.grey(70u8) }) }) })
+                }
+            }
+        }
+        v.text("end", clock(s.length), small)
+        if s.play_kind == "series" && s.play_episode.len() > 0 && s.length > 0.0 && s.length - s.at <= 45.0 {
+            if App.next_up(s) is .Some(ep) {
+                let label = cut("Next: ${ep.number}. ${ep.name}", 20)
+                let look = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(10.0, 0.0), bg: .Some(th.grey(44u8)), hover_bg: .Some(th.grey(58u8)) })
+                v.row("next", ui.Box { h: .Fixed(30.0), align: .Center, style: look }) { mut v =>
+                    v.on_click(.NextEp)
+                    v.text("t", label, v.style(ink(12.0, ui.FACE_MEDIUM, th.accent())))
+                }
+            }
+        }
+        button(th, mut v, "quieter", "minus", .Volume(0.0 - 10.0))
+        button(th, mut v, "mute", if s.volume < 1.0 { "speaker.slash.fill" } else { "speaker.wave.2.fill" }, .Mute)
+        v.text_box("vol", "${s.volume.to_u64()}%", .Fixed(40.0), .Hug, small)
+        button(th, mut v, "louder", "plus", .Volume(10.0))
+        button(th, mut v, "subs", "captions.bubble", .Panel(.Subs))
+        let audio: u64 = 0
+        for t in s.tracks { if t.sound { audio += 1 } }
+        if audio > 1 { button(th, mut v, "sound", "waveform", .Panel(.Sound)) }
+        button(th, mut v, "full", "arrow.up.left.and.arrow.down.right", .Full)
+    }
+}
+
+fn button(th: Look, mut v: ui.View<Msg>, key: str, symbol: str, move msg: Msg) {
+    let look = v.style(ui.Style { radius: 8.0, hover_bg: .Some(th.grey(56u8)) })
+    v.row(key, ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: look }) { mut v =>
+        v.on_click(move msg)
+        v.system_symbol("i", symbol, 20.0, 15.0, 1u8, .Color { color: th.grey(235u8) })
+    }
+}

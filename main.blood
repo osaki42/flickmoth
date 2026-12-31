@@ -1,0 +1,773 @@
+/// Flickmoth: finds films through Stremio-style plugins and plays them. This file runs the window;
+/// screens.blood draws it, plugins.blood reads plugins, net.m downloads, player.m plays.
+namespace flickmoth
+
+extern service Player {
+    fn start(quiet: u32) -> i32 = "pl_start"
+    fn place(w: f64, h: f64, show: u32) = "pl_place"
+    fn load(path: [u8], start: f64) -> i32 = "pl_load"
+    fn header(line: [u8]) = "pl_header"
+    fn add_subtitle(url: [u8], title: [u8], lang: [u8]) = "pl_add_subtitle"
+    fn stop() = "pl_stop"
+    fn showing() -> u32 = "pl_showing"
+    fn eof() -> u32 = "pl_eof"
+    fn idle() -> u32 = "pl_idle"
+    fn waiting() -> u32 = "pl_waiting"
+    fn pick(mut out: [u8]) -> u64 = "pl_pick"
+    fn tracks(mut out: [u8]) -> u64 = "pl_tracks"
+    fn track_count() -> u64 = "pl_track_count"
+    fn loaded(path: [u8]) -> u32 = "pl_loaded"
+    fn pause() = "pl_pause"
+    fn seek(to: f64, absolute: u32) = "pl_seek"
+    fn volume(by: f64) = "pl_volume"
+    fn loudness() -> f64 = "pl_loudness"
+    fn mute() = "pl_mute"
+    fn set(name: [u8], value: [u8]) = "pl_set"
+    fn subtitles() = "pl_subtitles"
+    fn time() -> f64 = "pl_time"
+    fn length() -> f64 = "pl_length"
+    fn paused() -> u32 = "pl_paused"
+    fn awake(on: u32) = "pl_awake"
+    fn browse(url: [u8]) = "pl_browse"
+    fn report() = "pl_report"
+    fn take_drops() = "pl_take_drops"
+    fn take_links() = "pl_take_links"
+    fn link(mut out: [u8]) -> u64 = "pl_link"
+    fn dropped(mut out: [u8]) -> u64 = "pl_dropped"
+    fn test_drop(path: [u8]) = "pl_test_drop"
+    fn meter() = "pl_meter"
+    fn close() = "pl_close"
+}
+
+extern service Net {
+    fn get(url: [u8]) -> u64 = "pl_get"
+    fn poster(url: [u8], w: u32, h: u32) -> u64 = "pl_poster"
+    fn done(mut out: [u64]) -> u32 = "pl_done"
+    fn take(mut out: [u8]) = "pl_take"
+    fn ratings(path: [u8]) = "pl_ratings"
+    fn rated() -> u64 = "pl_rated"
+    fn now() -> u64 = "pl_now"
+    fn rating(id: u64) -> u32 = "pl_rating"
+}
+
+const W: f32 = 1152.0
+const H: f32 = 720.0
+const HIDE_BAR_NS: u64 = 2500000000
+const SEARCH_WAIT_NS: u64 = 300000000
+const MAIN_WAIT_NS: u64 = 6000000000     // how long Cinemeta gets before TMDB is asked
+// Built-in lists: the movie database, the streaming services, and indie and world cinema. Must be BUILT_IN long.
+const BUILT: [(str, str); 3] = [
+    ("https://v3-cinemeta.strem.io", "Movie database"),
+    ("https://7a82163c306e-stremio-netflix-catalog-addon.baby-beamup.club", "Streaming Catalogs"),
+    ("https://mubi2stremio.adiba.ro", "Mubi Catalog")
+]
+
+pub struct Asked { id: u64, want: Want, at: u64 }
+
+/// The place of a question Cinemeta has sat on for too long, when TMDB could answer it instead; else the length.
+fn App.slow_main(s: App, asked: Vec<Asked>, now: u64) -> u64 {
+    if s.tmdb_key.len() > 0 {
+        for i in 0..asked.len() {
+            let main = match asked[i].want { .List { main, .. } => main, .Details { main, .. } => main, .Plugin { base } => base == s.plugins[0].base, _ => false }
+            if main && now > asked[i].at + MAIN_WAIT_NS { return i }
+        }
+    }
+    asked.len()
+}
+
+fn digits(t: str) -> u64 { let n: u64 = 0; for c in std.bytes.of_str(t) { if c >= '0' && c <= '9' { n = n * 10 + (c - '0').to_u64() } }; n }
+
+fn web(url: str) -> Vec<u8> { std.bytes.of_str(url) }
+
+/// Puts IMDb's rating on the titles that came in since last time.
+fn App.rate(mut s: App) needs { Net } {
+    while s.rated_to < s.items.len() {
+        let id = s.items[s.rated_to].id.clone()
+        let r = if id.starts_with("tt") { Net.rating(digits(id)) } else { 0u32 }
+        if r > 0u32 { s.items[s.rated_to].rating = "${r / 10u32}.${r % 10u32}" }
+        s.rated_to += 1
+    }
+}
+
+fn title_only(body: [u8], kind: str) -> Option<Item> { if read_tmdb_title(body, kind) is .Some(d) { .Some(d.0.clone()) } else { .None } }
+
+/// Handles one finished download.
+fn App.receive(mut s: App, mut sh: ui.Window, move want: Want, ok: bool, body: [u8], w: u64, h: u64) needs { ui.WindowHost, Player, Net } {
+    match move want {
+        .List { gen, main } => if gen == s.list_gen {
+            s.list_waiting -= 1
+            if ok { if s.add_items(read_items(body)) == 0 { s.list_end = true } }
+            // What is on the screen stays; TMDB goes on from there.
+            else if main && s.tmdb_key.len() > 0 { s.fall_back(); s.load_list(s.got > 0 && s.query.trim().len() == 0) }
+            else { s.list_failed = true }
+        }
+        .Tmdb { gen } => if gen == s.list_gen {
+            s.list_waiting -= 1
+            if !ok { s.list_failed = true } else if s.add_items(read_tmdb_list(body, s.kind_id(), if s.picks[2] > 0 && s.query.trim().len() == 0 { s.choices(2)[s.picks[2]] } else { "" })) == 0 { s.list_end = true }
+        }
+        .Fill { id } => s.got_fill(id, if ok { title_only(body, s.kind_id()) } else { .None })
+        .Key => s.got_key(ok)
+        .TmdbFind { gen } => if gen == s.open_gen {
+            let n = if ok { read_tmdb_find(body) } else { "" }
+            if n.len() > 0 { s.ask_tmdb_title(n) } else { s.got_tmdb_title(.None) }
+        }
+        .TmdbTitle { gen } => if gen == s.open_gen {
+            let found: Option<(Item, Vec<i64>)> = if ok { read_tmdb_title(body, s.open.kind) } else { .None }
+            s.got_tmdb_title(found)
+            let r = if s.open.id.starts_with("tt") { Net.rating(digits(s.open.id)) } else { 0u32 }
+            if r > 0u32 { s.open.rating = "${r / 10u32}.${r % 10u32}" }
+        }
+        .TmdbSeasons { id } => s.got_tmdb_seasons(id, if ok { read_tmdb_seasons(body, id) } else { [] })
+        .Details { gen, main } => if gen == s.open_gen {
+            s.details_waiting = false
+            let found: Option<(Item, Vec<Episode>)> = if ok { read_details(body) } else { .None }
+            if found is .Some(d) {
+                let pic = s.open.pic
+                let kind = s.open.kind.clone()
+                s.open = d.0.clone()
+                s.open.pic = pic
+                s.open.kind = kind
+                s.episodes = d.1.clone()
+                s.first_season()
+            } else if main && s.tmdb_key.len() > 0 { s.ask_tmdb() }
+        }
+        .Streams { gen, plugin } => if gen == s.open_gen {
+            s.streams_waiting -= 1
+            if ok { for x in read_streams(plugin, body) { s.streams.push(x.clone()) } }
+            s.pick_next_stream()
+        }
+        .Subs { gen, plugin } => if gen == s.open_gen && ok && s.page is .Player {
+            for x in read_subtitles(plugin, body) { s.plugin_subs.push(x.clone()) }
+            s.try_auto_plugin()
+        }
+        .Shop { community } => s.got_shop(community, if ok { read_directory(body) } else { [] })
+        .Logo => if ok { s.logo = sh.upload_image(body, w, h) }
+        .Age { id } => s.got_age(id, if ok { read_age(body) } else { "" })
+        .Plugin { base } => s.got_plugin(base, if ok { read_plugin(base, body) } else { .None })
+        .Pic { gen, at } => if gen == s.list_gen && !ok { if at < s.items.len() { s.items[at].poster = "" } } else if gen == s.list_gen && !(s.page is .MyList) {
+            let im = sh.upload_image(body, w, h)
+            while s.pics.len() <= at { s.pics.push(ui.ImageId.none()) }
+            s.pics[at] = im
+        }
+        .SeenPic { id } => if ok {
+            let wanted = false
+            for i in s.seen_wanted() { if s.seen[i].id == id { wanted = true } }
+            if wanted {
+                let im = sh.upload_image(body, w, h)
+                let placed = false
+                for i in 0..s.seen_pics.len() {
+                    if s.seen_pics[i].id == id {
+                        let old = s.seen_pics[i].im
+                        if !old.is_none() { sh.release_image(old) }
+                        s.seen_pics[i].im = im
+                        placed = true
+                    }
+                }
+                if !placed { s.seen_pics.push(PicRef { id: id.clone(), im }) }
+            }
+        }
+        .OpenPic { id } => if id == s.open.id {
+            if !s.open_pic.im.is_none() { sh.release_image(s.open_pic.im) }
+            s.open_pic = PicRef { id, im: if ok { sh.upload_image(body, w, h) } else { ui.ImageId.none() } }
+        }
+        .MyPic { gen, at } => if gen == s.my_gen && s.page is .MyList && ok {
+            let im = sh.upload_image(body, w, h)
+            while s.my_pics.len() <= at { s.my_pics.push(ui.ImageId.none()) }
+            if at < s.my_list.len() {
+                let old = s.my_pics[at]
+                if !old.is_none() { sh.release_image(old) }
+                s.my_pics[at] = im
+            } else { sh.release_image(im) }
+        }
+    }
+}
+
+/// Starts a film. Web films may bring their own request headers.
+fn App.load(mut s: App, url: str, title: str, headers: Vec<str>, start: f64) needs { Player } {
+    Player.header(web("").view_of())
+    for h in headers { Player.header(web(h).view_of()) }
+    if !(s.page is .Player) { s.from = s.page }
+    s.title = title.clone()
+    s.at = 0.0
+    s.length = 0.0
+    s.showing = false
+    s.note = ""
+    s.film_path = url.clone()
+    s.recording = true
+    s.eof_done = true
+    s.next_wait = false
+    s.save_place = false
+    s.start_at = 0.0
+    s.tracks = []
+    s.track_count = 999999999
+    s.panel = .None
+    s.delay = 0
+    s.view_lang = s.settings.lang.clone()
+    s.more_langs = false
+    s.sub_set = .None
+    s.aid_set = .None
+    s.plugin_subs = []
+    s.add_sub = .None
+    s.auto_done = false
+    s.tune = true
+    s.refresh_tracks = false
+    s.refresh_at = 0
+    s.tracks_applied = false
+    s.page = if Player.load(web(url).view_of(), start) != 0 { .Player } else { s.from }
+    if s.page is .Player { Player.set(web("pause").view_of(), web("no").view_of()) }
+}
+
+fn App.resume_for_file(s: App, path: str) -> f64 {
+    for e in s.seen { if e.id == path && !e.done { return e.at } }
+    0.0
+}
+
+fn App.start_file(mut s: App, path: str, start: f64) needs { Player } {
+    s.play_id = path.clone()
+    s.play_kind = "file"
+    s.play_name = file_name(path)
+    s.play_poster = ""
+    s.play_episode = ""
+    s.play_episode_name = ""
+    s.play_plugin = ""
+    s.play_stream_name = ""
+    let none: Vec<str> = []
+    s.load(path, file_name(path), none, start)
+}
+
+fn has_pic(pics: Vec<PicRef>, id: str) -> bool { for p in pics { if p.id == id { return true } }; false }
+
+fn sync_cont(mut s: App, mut sh: ui.Window) needs { ui.WindowHost } {
+    let want_ids: Vec<str> = []
+    let want_urls: Vec<str> = []
+    for i in s.seen_wanted() {
+        let e = s.seen[i]
+        want_ids.push(e.id.clone())
+        want_urls.push(if is_web(e.poster) { e.poster.clone() } else { "" })
+    }
+    let kept: Vec<PicRef> = []
+    for pr in s.seen_pics {
+        if has(want_ids, pr.id) { kept.push(pr.clone()) } else if !pr.im.is_none() { sh.release_image(pr.im) }
+    }
+    s.seen_pics = kept
+    for i in 0..want_ids.len() {
+        if want_urls[i].len() > 0 && !has_pic(s.seen_pics, want_ids[i]) {
+            s.seen_pics.push(PicRef { id: want_ids[i].clone(), im: ui.ImageId.none() })
+            s.todo.push(Request { want: .SeenPic { id: want_ids[i].clone() }, url: want_urls[i].clone() })
+        }
+    }
+}
+
+fn App.seen_img(s: App, id: str) -> ui.ImageId {
+    for p in s.seen_pics { if p.id == id { return p.im } }
+    ui.ImageId.none()
+}
+
+fn App.read_tracks(mut s: App) needs { Player } {
+    let buf: buf<u8> = std.buf.filled<u8>(8192, 0u8)
+    let n = { let out = std.buf.slice_u8_mut(mut buf, 0u64, 8192u64); Player.tracks(mut out) }
+    s.tracks = parse_tracks(std.text.from_utf8_slice(std.buf.slice_u8_mut(mut buf, 0u64, n)) ?? "")
+}
+
+fn read_saved(dir: str) -> Vec<SavedPlugin> needs { std.sys.Fs } {
+    read_saved_plugins(try { std.sys.Fs.read_text("$dir/plugins.txt")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" })
+}
+
+fn App.load_settings(mut s: App, dir: str) needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("$dir/settings.txt")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    s.settings = read_settings(text)
+}
+
+/// Writes a new file first, so a crash never leaves half of one.
+fn save_text_file(dir: str, name: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+        std.sys.Fs.write("$dir/new-$name", web(text))?
+        std.sys.Fs.rename("$dir/new-$name", "$dir/$name")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn App.save_settings(s: App, dir: str) -> bool needs { std.sys.Fs } {
+    let text = "subtitle_language=${s.settings.lang}\nsubtitles=${if s.settings.subs { "on" } else { "off" }}\nsize=${s.settings.size}\nheight=${s.settings.height}\nsound_language=${s.settings.sound}\nvolume=${s.settings.volume}\nnext_episode=${if s.settings.auto_next { "on" } else { "off" }}\nhome=${if s.settings.shows { "shows" } else { "movies" }}\nstream_filter=${s.settings.sharp}\nfilm_information=${if s.settings.tmdb { "tmdb" } else { "cinemeta" }}\ntheme=${THEMES[s.settings.theme].0}\n"
+    save_text_file(dir, "settings.txt", text)
+}
+
+fn App.load_state(mut s: App, dir: str) needs { std.sys.Fs } {
+    let ht = try { std.sys.Fs.read_text("$dir/history.txt")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    s.seen = read_history(ht)
+    s.cont_dirty = s.seen.len() > 0
+    let wt = try { std.sys.Fs.read_text("$dir/watched.txt")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    s.watched = read_watched(wt)
+    s.diary = read_diary(try { std.sys.Fs.read_text("$dir/diary.txt")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" })
+    let lt = try { std.sys.Fs.read_text("$dir/list.txt")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    s.my_list = read_list(lt)
+}
+
+/// The age-rating website's key sits beside the plugin links, readable only by this user.
+fn App.load_ages(mut s: App, dir: str) needs { std.sys.Fs } {
+    let key = try { std.sys.Fs.read_text("$dir/tmdb.txt")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    s.tmdb_key = key.trim().clone()
+    let text = try { std.sys.Fs.read_text("$dir/ages.txt")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    for line in text.split("\n") { let p = line.split("\t"); if p.len() == 2 && s.ages.len() < 5000 { s.ages.push((p[0].clone(), p[1].clone())) } }
+}
+
+fn App.save_ages(s: App, dir: str) -> bool needs { std.sys.Fs } {
+    let text = ""
+    for a in s.ages { if a.1.len() > 0 { text = "$text${a.0}\t${a.1}\n" } }
+    save_text_file(dir, "ages.txt", text)
+}
+
+fn App.save_history(s: App, dir: str) -> bool needs { std.sys.Fs } {
+    let text = ""
+    for e in s.seen { text = "$text${history_line(e)}" }
+    save_text_file(dir, "history.txt", text)
+}
+
+fn App.save_watched(s: App, dir: str) -> bool needs { std.sys.Fs } {
+    let text = ""
+    for id in s.watched { text = "$text$id\n" }
+    save_text_file(dir, "watched.txt", text)
+}
+
+fn App.save_list(s: App, dir: str) -> bool needs { std.sys.Fs } {
+    let text = ""
+    for it in s.my_list { text = "$text${list_line(it)}" }
+    save_text_file(dir, "list.txt", text)
+}
+
+/// Plugin links can hold private keys, so they sit in a folder only this user can open.
+fn App.save(s: App, dir: str) -> bool needs { std.sys.Fs } {
+    let text = ""
+    // A built-in one is only written down when it is off.
+    for i in 0..s.plugins.len() { let p = s.plugins[i]; if i >= BUILT_IN || p.off { text = "$text${p.base}\t${p.name.replace("\t", " ")}\t${if p.off { "off" } else { "on" }}\n" } }
+    save_text_file(dir, "plugins.txt", text)
+}
+
+pub fn main() -> u8 { provide { ui.WindowHost, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, Player, Net } { run() } }
+
+fn run() -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, Player, Net } {
+    let app = App.new()
+    let dir = "${std.sys.home_dir() ?? ""}/Library/Application Support/Flickmoth"
+    // Test switches: a step list such as "wait,search:big buck,wait,show:0,wait,play:0,sleep:5,report".
+    let steps: Vec<str> = []
+    let picture = false
+    let main_at = BUILT[0].0.clone()
+    let args = std.os.args()
+    let film = ""
+    let win_w: f32 = W
+    let win_h: f32 = H
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "--headless-render" { picture = true }
+        else if a == "--data" && i + 1 < args.len() { dir = args[i + 1].clone() }
+        else if a == "--steps" && i + 1 < args.len() { for x in args[i + 1].split(",") { steps.push(x.clone()) } }
+        else if (a == "--window" || a == "--size") && i + 1 < args.len() {
+            try { let kv = args[i + 1].split_once("x")?; win_w = std.num.parse_u64(kv.before.trim())?.to_f32(); win_h = std.num.parse_u64(kv.after.trim())?.to_f32() }
+            catch { std.NotFound { .. } => {}, std.Malformed { .. } => {}, std.Overflow { .. } => {} }
+        }
+        else if a == "--main" && i + 1 < args.len() { main_at = args[i + 1].clone() }     // stands in for Cinemeta
+        else if i == 0 && a.starts_with("/") { film = a.clone() }
+    }
+    // Tests are kept quiet unless they say "loud".
+    let testing = steps.len() > 0 && !has(steps, "loud")
+    app.load_settings(dir)
+    app.load_ages(dir)
+    app.todo.push(Request { want: .Logo, url: "flickmoth:logo" })
+    if app.settings.shows { app.kind = 1 }
+    app.load_state(dir)
+    let sh = ui.Window.open(win_w, win_h, "Flickmoth", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { min_w_pt: 860.0, min_h_pt: 480.0 })
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    if Player.start(if testing { 1u32 } else { 0u32 }) == 0 && !picture { std.sys.Stdio.eprintln("Flickmoth could not start its player"); return 3 }
+    defer Player.close()
+    Player.take_drops()
+    Player.take_links()
+    if !testing && !picture { Player.set(web("volume").view_of(), web("${app.settings.volume}").view_of()) }
+
+    // Built-in plugins first, then yours. Each has its place from the start, so a slow one holds nothing up.
+    let saved: Vec<str> = []
+    for i in 0..BUILT.len() { let at = if i == 0 { main_at.clone() } else { BUILT[i].0.clone() }; saved.push(at.clone()); app.plugins.push(waiting_plugin(at, BUILT[i].1, false)) }
+    let nameless = false
+    for x in read_saved(dir) {
+        if x.name.len() == 0 { nameless = true }
+        let known = false
+        for i in 0..saved.len() { if saved[i] == x.base { known = true; app.plugins[i].off = x.off && i > 0 } }
+        if !known { saved.push(x.base.clone()); app.plugins.push(waiting_plugin(x.base, x.name, x.off)) }
+    }
+    for x in saved { app.todo.push(Request { want: .Plugin { base: x.clone() }, url: "$x/manifest.json" }) }
+    app.now = Net.now()
+    if app.on_tmdb() { app.load_list(false) } else { app.list_waiting = 1 }
+    Net.ratings(web("$dir/ratings.bin").view_of())
+    let left = saved.len()
+    if film.len() > 0 { let st = app.resume_for_file(film); app.start_file(film, st) }
+
+    let w = ui.Scene.open<Msg>(4096, win_w, win_h)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText {}
+    let asked: Vec<Asked> = []
+    let moved = std.sys.Clock.now()
+    let load_at = moved
+    let history_saved = moved
+    let diary_at = moved
+    let watch_at = moved
+    let last_page = app.page
+    let px: f32 = 0.0
+    let py: f32 = 0.0
+    let placed_w: f64 = 0.0
+    let placed_h: f64 = 0.0
+    let placed_on = false
+    let search_from: u64 = 0
+    let pic_gen: u64 = 0
+    let step: u64 = 0
+    let snap = ""
+    let step_at = moved
+    loop {
+        let wait: u64 = if picture { 0 } else if asked.len() > 0 || app.search_at > 0 { 12 } else { 100 }
+        let open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+            sh.poll_inputs_with(wait, mut into, mut w, mut app, text, draw, on)
+        }
+        if !open || w.quit { break }
+        let now = std.sys.Clock.now()
+
+        if app.settings_dirty && (app.settings_at == 0 || now - app.settings_at >= 1000000000) {
+            app.settings_dirty = false
+            let _ = app.save_settings(dir)
+            app.settings_at = now
+        }
+        if app.ages_dirty && app.ages_waiting == 0 { app.ages_dirty = false; let _ = app.save_ages(dir) }
+        if app.key_dirty { app.key_dirty = false; if !save_text_file(dir, "tmdb.txt", app.tmdb_key) { app.key_note = "Added for now, but it couldn't be saved." } }
+        if app.history_dirty { app.history_dirty = false; let _ = app.save_history(dir) }
+        if app.diary_dirty && (!(app.page is .Player) || now - diary_at > 60000000000) { app.diary_dirty = false; diary_at = now; let _ = save_text_file(dir, "diary.txt", diary_text(app.diary)) }
+        if app.watched_dirty { app.watched_dirty = false; let _ = app.save_watched(dir) }
+        if app.list_dirty { app.list_dirty = false; let _ = app.save_list(dir) }
+
+        if app.page != last_page {
+            if last_page is .MyList {
+                for p in app.my_pics { if !p.is_none() { sh.release_image(p) } }
+                app.my_pics = []
+                app.my_gen += 1
+                app.my_dirty = false
+            }
+            if app.page is .MyList {
+                for p in app.pics { if !p.is_none() { sh.release_image(p) } }
+                app.pics = []
+                app.home_reload = true
+                app.my_dirty = true
+            } else if app.page is .Home && app.home_reload {
+                app.home_reload = false
+                app.load_list(false)
+            }
+            last_page = app.page
+            w.invalidate()
+        }
+        if app.cont_dirty {
+            app.cont_dirty = false
+            sync_cont(mut app, mut sh)
+        }
+        if app.page is .MyList && app.my_dirty {
+            app.my_dirty = false
+            app.my_gen += 1
+            app.my_pics = []
+            for i in 0..app.my_list.len() { app.my_pics.push(ui.ImageId.none()) }
+            for i in 0..app.my_list.len() {
+                let p = app.my_list[i].poster.clone()
+                if is_web(p) { app.todo.push(Request { want: .MyPic { gen: app.my_gen, at: i }, url: p }) }
+            }
+        }
+
+        // Search once typing pauses.
+        if app.search_at == 1 { search_from = now; app.search_at = 2 }
+        if app.search_at == 2 && now - search_from > SEARCH_WAIT_NS { app.load_list(false); w.invalidate() }
+
+        // Drop the old posters when the list changes.
+        if app.list_gen != pic_gen {
+            pic_gen = app.list_gen
+            for p in app.pics { if !p.is_none() { sh.release_image(p) } }
+            app.pics = []
+        }
+        if app.todo.len() > 0 {
+            let todo = std.mem.replace(mut app.todo, [])
+            for r in todo {
+                let url = web(r.url)
+                let id = if r.want is .Logo { Net.poster(url.view_of(), 72, 72) } else if r.want is .Pic { .. } || r.want is .SeenPic { .. } || r.want is .MyPic { .. } || r.want is .OpenPic { .. } { Net.poster(url.view_of(), PIC_W.to_u32(), PIC_H.to_u32()) } else { Net.get(url.view_of()) }
+                asked.push(Asked { id, want: r.want.clone(), at: now })
+            }
+        }
+        let took: u64 = 0
+        while took < 6 {
+            let info: [u64; 5] = [0; 5]
+            let slow = app.slow_main(asked, now)
+            if slow < asked.len() { info[0] = asked[slow].id } else if Net.done(mut info) == 0 { break }
+            let given_up = slow < asked.len()
+            took += 1
+            let body: buf<u8> = std.buf.filled<u8>(std.num.max<u64>(info[4], 1), 0u8)
+            if !given_up { let out = std.buf.slice_u8_mut(mut body, 0u64, info[4]); Net.take(mut out) }
+            let at = asked.len()
+            for i in 0..asked.len() { if asked[i].id == info[0] { at = i } }
+            if at == asked.len() { continue }
+            let a = try { asked.remove(at)? } catch { std.NotFound { .. } => continue }
+            let bytes = std.buf.slice_u8_mut(mut body, 0u64, info[4])
+            let ok = info[1] == 200
+            let place = app.plugins.len()
+            if a.want is .Plugin { base } { for i in 0..app.plugins.len() { if app.plugins[i].base == base { place = i } } }
+            if left > 0 && place < app.plugins.len() {
+                left -= 1
+                app.settle(place, if ok { read_plugin(app.plugins[place].base, bytes) } else { .None })
+                if left == 0 && nameless { let _ = app.save(dir) }
+                if place == 0 { app.main_answered() }
+            } else { app.receive(mut sh, a.want.clone(), ok, bytes, info[2], info[3]) }
+            w.invalidate()
+        }
+        app.now = Net.now()
+        let rated = Net.rated()
+        if rated != app.rated { app.rated = rated; app.rated_to = 0; w.invalidate() }
+        app.rate()
+        // A filter can leave few titles, so keep asking until there is a screenful.
+        if app.wants_more() { app.load_list(true); w.invalidate() }
+        if app.changed { app.changed = false; if !app.save(dir) { app.link_note = "Added for now, but it couldn't be saved" }; app.list = 0; app.load_list(false) }
+
+        let link: buf<u8> = std.buf.filled<u8>(8192, 0u8)
+        let long = { let out = std.buf.slice_u8_mut(mut link, 0u64, 8192u64); Player.link(mut out) }
+        if long > 0 { let _ = on(mut app, .FromWeb(std.text.from_utf8_slice(std.buf.slice_u8_mut(mut link, 0u64, long)) ?? ""), ui.Cmds.new<Msg>()); w.invalidate() }
+        if app.browse.len() > 0 { Player.browse(web(app.browse).view_of()); app.browse = "" }
+        let path: buf<u8> = std.buf.filled<u8>(4096, 0u8)
+        let n = { let out = std.buf.slice_u8_mut(mut path, 0u64, 4096u64); Player.dropped(mut out) }
+        if n > 0 { app.record_place() }     // something else may be playing
+        if app.pick || n > 0 {
+            if app.pick && n == 0 { let out = std.buf.slice_u8_mut(mut path, 0u64, 4096u64); n = Player.pick(mut out) }
+            app.pick = false
+            if n > 0 {
+                let f = std.text.from_utf8_slice(std.buf.slice_u8_mut(mut path, 0u64, n)) ?? ""
+                let st = app.resume_for_file(f)
+                app.start_file(f, st)
+                load_at = now
+                history_saved = now
+            }
+            w.invalidate()
+        }
+        if app.play_file.len() > 0 {
+            let f = app.play_file.clone()
+            app.play_file = ""
+            let st = app.start_at
+            app.start_file(f, st)
+            load_at = now
+            history_saved = now
+            w.invalidate()
+        }
+        if app.play is .Some(i) {
+            app.play = .None
+            if i < app.streams.len() && app.streams[i].url.len() > 0 {
+                let x = app.streams[i].clone()
+                app.play_id = app.open.id.clone()
+                app.play_kind = app.open.kind.clone()
+                app.play_name = app.open.name.clone()
+                app.play_poster = app.open.poster.clone()
+                if app.open.kind == "movie" {
+                    app.play_episode = ""
+                    app.play_episode_name = ""
+                } else {
+                    app.play_episode = app.episode.clone()
+                    app.play_episode_name = app.episode_name.clone()
+                }
+                app.play_plugin = x.plugin.clone()
+                app.play_stream_name = x.name.clone()
+                let st = app.start_at
+                app.load(x.url, if app.episode_name.len() > 0 { "${app.open.name}   ${app.episode_name}" } else { app.open.name.clone() }, x.headers, st)
+                load_at = now
+                history_saved = now
+                for p in app.plugins { if p.can("subtitles", app.open.kind, app.episode) { app.todo.push(Request { want: .Subs { gen: app.open_gen, plugin: p.name.clone() }, url: "${p.base}/subtitles/${escape(app.open.kind)}/${escape(app.episode)}.json" }) } }
+            }
+            w.invalidate()
+        }
+        if app.save_place {
+            app.save_place = false
+            if app.recording { app.record_place() }
+            history_saved = now
+        }
+        if app.stop {
+            app.stop = false
+            Player.stop()
+            app.showing = false
+            app.recording = false
+            app.next_wait = false
+            app.recompute_start()
+            w.invalidate()
+        }
+        if app.pause { app.pause = false; Player.pause() }
+        if app.subs { app.subs = false; Player.subtitles() }
+        if app.mute { app.mute = false; Player.mute() }
+        if app.loud != 0.0 {
+            Player.volume(app.loud)
+            if !testing {
+                let target = app.settings.volume.to_f64() + app.loud
+                let n = if target < 0.0 { 0u64 } else if target > 200.0 { 200u64 } else { target.to_u64() }
+                app.settings.volume = n
+                app.settings_dirty = true
+            }
+            app.loud = 0.0
+        }
+        if app.skip != 0.0 { Player.seek(app.skip, 0u32); app.skip = 0.0 }
+        if app.jump is .Some(t) { app.jump = .None; Player.seek(t, 1u32) }
+
+        if app.page is .Player {
+            if app.refresh_at > 0 && now >= app.refresh_at { app.refresh_at = 0; app.refresh_tracks = true }
+            if app.tune {
+                app.tune = false
+                Player.set(web("sub-delay").view_of(), web(tenths(app.delay)).view_of())
+                Player.set(web("sub-scale").view_of(), web(scale_str(app.settings.size)).view_of())
+                Player.set(web("sub-pos").view_of(), web("${100 - app.settings.height}").view_of())
+                Player.set(web("sub-visibility").view_of(), web(if app.settings.subs { "yes" } else { "no" }).view_of())
+            }
+            let sid = app.sub_set.clone()
+            app.sub_set = .None
+            if sid is .Some(id) {
+                Player.set(web("sid").view_of(), web("${id}").view_of())
+                app.refresh_tracks = true
+                app.refresh_at = now + 200000000
+            }
+            let aid = app.aid_set.clone()
+            app.aid_set = .None
+            if aid is .Some(v) {
+                Player.set(web("aid").view_of(), web(v).view_of())
+                app.refresh_tracks = true
+                app.refresh_at = now + 200000000
+            }
+            let add = app.add_sub
+            app.add_sub = .None
+            if add is .Some(i) && i < app.plugin_subs.len() {
+                let sub = app.plugin_subs[i].clone()
+                Player.add_subtitle(web(sub.url).view_of(), web(sub.plugin).view_of(), web(sub.lang).view_of())
+                app.tune = true
+                app.refresh_tracks = true
+                app.refresh_at = now + 300000000
+            }
+            if now - load_at > 100000000 && Player.loaded(web(app.film_path).view_of()) != 0 {
+                let tc = Player.track_count()
+                if tc != app.track_count || app.refresh_tracks {
+                    app.track_count = tc
+                    app.refresh_tracks = false
+                    app.read_tracks()
+                    if !app.tracks_applied && tc > 0 {
+                        app.tracks_applied = true
+                        app.apply_film()
+                    }
+                    app.try_auto_plugin()
+                    w.invalidate()
+                }
+            }
+            let at = Player.time()
+            let paused = Player.paused() != 0u32
+            let length = Player.length()
+            let showing = Player.showing() != 0u32
+            let waiting = Player.waiting() != 0u32
+            let volume = Player.loudness()
+            if volume != app.volume { app.volume = volume; moved = now; w.invalidate() }
+            if waiting != app.waiting { app.waiting = waiting; w.invalidate() }
+            // The bar only needs redrawing when something in it changes.
+            if at.to_u64() != app.at.to_u64() || paused != app.paused || length != app.length || showing != app.showing { w.invalidate(); Player.awake(if paused { 0u32 } else { 1u32 }) }
+            app.at = at
+            app.paused = paused
+            app.length = length
+            app.showing = showing
+            // Only time the film really runs counts; a gap means the Mac slept.
+            if app.recording && showing && !paused && !waiting && Player.eof() == 0u32 && now - watch_at < 2000000000 { app.watched_for(now - watch_at) }
+            watch_at = now
+            if Player.eof() == 0u32 { app.eof_done = false } else if !app.eof_done {
+                app.eof_done = true
+                if app.play_kind == "series" && app.play_episode.len() > 0 {
+                    app.begin_next(true)
+                } else if app.play_kind == "movie" || app.play_kind == "file" {
+                    if app.length > 0.0 { app.at = app.length }
+                    app.record_place()
+                    app.recording = false
+                    app.stop = true
+                    app.page = app.from
+                }
+                w.invalidate()
+            }
+            if app.page is .Player && app.showing && app.recording && app.at >= 30.0 && !app.eof_done && now - history_saved >= 10000000000 {
+                app.record_place()
+                history_saved = now
+            }
+            if Player.idle() != 0u32 && now - load_at > 1500000000 {
+                app.page = app.from
+                app.note = "That one didn't play. The link may have expired, so try another."
+                Player.awake(0u32)
+                w.invalidate()
+            }
+            if w.eph.pointer_x != px || w.eph.pointer_y != py { px = w.eph.pointer_x; py = w.eph.pointer_y; moved = now }
+            let bar = app.paused || app.waiting || !app.showing || now - moved < HIDE_BAR_NS || app.panel != .None
+            if bar != app.bar { app.bar = bar; w.invalidate() }
+        }
+        let vp = w.slab.v.vp()
+        if vp.w != app.w { app.w = vp.w; w.invalidate() }
+        let on_film = app.page is .Player && app.showing
+        let panel_open = app.page is .Player && app.panel != .None
+        let fw = (vp.w - (if panel_open { PANEL } else { 0.0 })).to_f64()
+        let fh = (vp.h - (if app.bar { BAR } else { 0.0 })).to_f64()
+        if on_film != placed_on || (on_film && (fw != placed_w || fh != placed_h)) {
+            placed_w = fw
+            placed_h = fh
+            placed_on = on_film
+            Player.place(fw, fh, if on_film { 1u32 } else { 0u32 })
+            w.invalidate()
+        }
+
+        if steps.len() > 0 { let took_ms = (std.sys.Clock.now() - now) / 1000000; if took_ms > 60 { std.sys.Stdio.eprintln("STUCK for $took_ms ms") } }
+        if step < steps.len() {
+            let s = steps[step].clone()
+            let settled = left == 0 && asked.len() == 0 && app.todo.len() == 0 && app.search_at == 0
+            let arg = ""
+            try { let kv = s.split_once(":")?; arg = kv.after.clone() } catch { std.NotFound { .. } => {} }
+            let number = digits(arg)
+            let ready = if s == "wait" { settled || now - step_at > 25000000000 } else if s.starts_with("sleep:") { now - step_at > number * 1000000000 } else { true }
+            if ready {
+                if !(s == "wait" || s.starts_with("sleep:")) {
+                    let m: Option<Msg> = if s.starts_with("search:") { .Some(.Query(arg.clone())) } else if s.starts_with("kind:") { .Some(.Kind(number)) } else if s.starts_with("list:") { .Some(.List(number)) }
+                        else if s.starts_with("show:") { .Some(.Show(number)) } else if s.starts_with("episode:") { .Some(.Episode(number)) } else if s.starts_with("play:") { .Some(.Play(number)) }
+                        else if s.starts_with("link:") { .Some(.Link(arg.clone())) } else if s == "add" { .Some(.Add) } else if s.starts_with("remove:") { .Some(.Remove(number)) } else if s == "back" { .Some(.Back) }
+                        else if s.starts_with("jump:") { .Some(.Jump(number.to_f64() / 1000.0)) } else if s.starts_with("louder:") { .Some(.Volume(number.to_f64())) } else if s == "mute" { .Some(.Mute) } else if s == "subs" { .Some(.Subtitles) } else if s == "more" { .Some(.More) } else if s == "plugins" { .Some(.Go(.Plugins)) } else if s == "home" { .Some(.Go(.Home)) }
+                        else if s.starts_with("panel:") { if arg == "subs" { .Some(.Panel(.Subs)) } else if arg == "sound" { .Some(.Panel(.Sound)) } else { .Some(.Escape) } } else if s.starts_with("lang:") { .Some(.PickLang(arg.clone())) }
+                        else if s == "subs_off" { .Some(.SubsOff) } else if s == "earlier" { .Some(.Delay(0 - 1)) } else if s == "later" { .Some(.Delay(1)) } else if s == "more_langs" { .Some(.MoreLangs) } else if s == "settings" { .Some(.Go(.Settings)) } else if s == "files" { .Some(.Go(.Files)) } else if s == "home_movies" { .Some(.HomeOn(false)) } else if s.starts_with("sharp:") { .Some(.Sharp(number)) } else if s == "more_streams" { .Some(.MoreStreams) } else if s == "shop" { .Some(.Shop(true)) } else if s == "yours" { .Some(.Shop(false)) } else if s.starts_with("give:") { .Some(.Give(number)) } else if s.starts_with("find:") { .Some(.Find(arg.clone())) } else if s.starts_with("addfrom:") { if number < app.shop_shown().len() { .Some(.AddFrom(app.shop_shown()[number])) } else { .None } } else if s.starts_with("switch:") { .Some(.Switch(number)) } else if s == "pause" { .Some(.Pause) } else if s == "stats" { .Some(.Go(.Stats)) } else if s.starts_with("period:") { .Some(.Period(number)) } else if s.starts_with("theme:") { .Some(.Theme(number)) } else if s.starts_with("info:") { .Some(.Info(arg == "tmdb")) } else if s.starts_with("key:") { .Some(.KeyText(if arg == "saved" { app.tmdb_key.clone() } else { arg.clone() })) } else if s == "add_key" { .Some(.AddKey) } else if s == "drop_key" { .Some(.DropKey) } else if s == "retry" { .Some(.Retry) } else if s == "accept" { .Some(.Accept(true)) } else if s.starts_with("web:") { .Some(.FromWeb(arg.clone())) } else if s == "auto_next" { .Some(.AutoNext(!app.settings.auto_next)) } else if s == "home_shows" { .Some(.HomeOn(true)) } else if s == "history" { .Some(.Go(.History)) } else if s.starts_with("forget:") { if number < app.seen.len() { .Some(.RemoveSeen(app.seen[number].id.clone())) } else { .None } } else if s == "ask_clear" { .Some(.AskClear(true)) } else if s == "clear_seen" { .Some(.ClearSeen) } else if s.starts_with("menu:") { .Some(.Menu(number)) } else if s.starts_with("pick:") { .Some(.Pick(number)) } else if s == "clear" { .Some(.NoFilter) } else if s.starts_with("my:") { .Some(.ShowMy(number)) } else if s == "mylist" { .Some(.Go(.MyList)) } else if s == "save" { .Some(.ToggleSave) } else if s == "start_again" { .Some(.StartAgain) } else if s == "next" { .Some(.NextEp) }
+                        else if s.starts_with("resume:") { let at = number; let n: u64 = 0; let id = ""; for e in app.seen { if e.going() { if n == at { id = e.id.clone() }; n += 1 } }; if id.len() > 0 { .Some(.Resume(id)) } else { .None } }
+                        else if s.starts_with("hide:") { let at = number; let n: u64 = 0; let id = ""; for e in app.seen { if e.going() { if n == at { id = e.id.clone() }; n += 1 } }; if id.len() > 0 { .Some(.HideSeen(id)) } else { .None } }
+                        else if s.starts_with("plug:") { let at: u64 = 999999; for i in 0..app.plugin_subs.len() { if at == 999999 && !app.plugin_subs[i].loaded && lang_key(app.plugin_subs[i].lang) == lang_key(arg) { at = i } }; if at < app.plugin_subs.len() { .Some(.PickPluginSub(at)) } else { .None } }
+                        else if s.starts_with("sound:") { let id: i64 = 0; let found = false; for t in app.tracks { if !found && t.sound && lang_key(t.lang) == lang_key(arg) { id = t.id; found = true } }; if found { .Some(.PickSound(id)) } else { .None } }
+                        else if s.starts_with("size:") { if arg == "up" { .Some(.Size(10)) } else { .Some(.Size(0 - 10)) } }
+                        else if s.starts_with("height:") { if arg == "up" { .Some(.Height(5)) } else { .Some(.Height(0 - 5)) } } else { .None }
+                    if move m is .Some(x) { let _ = on(mut app, move x, ui.Cmds.new<Msg>()) }
+                    if s.starts_with("window:") {
+                        try {
+                            let kv = arg.split_once("x")?
+                            let ww = std.num.parse_u64(kv.before.trim())?
+                            let hh = std.num.parse_u64(kv.after.trim())?
+                            sh.set_logical_size(ww.to_u32(), hh.to_u32())
+                            let _ = sh.post_event(ui.engine.EV_RESIZE, 0u32, (ww.to_f64() * 16.0).to_i32(), (hh.to_f64() * 16.0).to_i32())
+                        } catch { std.NotFound { .. } => {}, std.Malformed { .. } => {}, std.Overflow { .. } => {} }
+                    }
+                    if s == "report" { std.sys.Stdio.eprintln("diary ${app.diary.len()} secs ${if app.diary.len() > 0 { app.diary[app.diary.len() - 1].secs } else { 0u64 }} theme ${app.settings.theme} from ${if app.on_tmdb() { "tmdb" } else { "cinemeta" }} backup ${app.backup} failed ${app.list_failed} open ${app.open.id} [${app.open.name}] ${app.open.year} ${app.open.rating} ${app.open.runtime} season ${app.season} key ${app.tmdb_key.len()} [${app.key_note}] shop ${app.shop.len()} fits ${app.shop_shown().len()} offer ${if app.offer is .None { "no" } else { "yes" }} kind ${app.kind} ages ${app.ages.len()} waiting ${app.ages_waiting} seen ${app.seen.len()} ticks ${app.watched.len()} saved ${app.my_list.len()} rated ${app.rated} lists ${app.lists().len()} shown ${app.shown().len()} items ${app.items.len()} got ${app.got} pics ${app.pics.len()} episodes ${app.episodes.len()} streams ${app.streams.len()} plugins ${app.plugins.len()} player ${app.page is .Player} page ${if app.page is .MyList { "mylist" } else if app.page is .Details { "details" } else if app.page is .Player { "player" } else if app.page is .Plugins { "plugins" } else { "home" }} note [${app.note}] link [${app.link_note}] plugin_subs ${app.plugin_subs.len()}"); std.sys.Stdio.eprintln("   settings: lang ${app.settings.lang} subs ${app.settings.subs} size ${app.settings.size} height ${app.settings.height} sound ${app.settings.sound} volume ${app.settings.volume} delay ${tenths(app.delay)}"); let ls = ""; for c in app.sub_langs() { ls = "$ls${if ls.len() > 0 { "," } else { "" }}${if c.len() == 0 { "Unknown" } else { c }}" }; let fok: u32 = if app.page is .Player { Player.loaded(web(app.film_path).view_of()) } else { 0u32 }; std.sys.Stdio.eprintln("   langs: $ls view [${app.view_lang}] more ${app.more_langs} film_ok $fok"); std.sys.Stdio.eprintln("   state: seen ${app.seen.len()} watched ${app.watched.len()} mylist ${app.my_list.len()} recording ${app.recording} start ${app.start_at} next_wait ${app.next_wait} play [${app.play_kind} ${app.play_episode}] season ${app.season} ep [${app.episode}] seen_pics ${app.seen_pics.len()} my_pics ${app.my_pics.len()}"); for e in app.seen { std.sys.Stdio.eprintln("   seen id ${e.id} kind ${e.kind} name [${e.name}] ep [${e.episode}] epname [${e.episode_name}] at ${e.at} len ${e.length} done ${e.done}") }; for w in app.watched { std.sys.Stdio.eprintln("   watched $w") }; for it in app.my_list { std.sys.Stdio.eprintln("   saved ${it.id} [${it.name}]") }; for t in app.tracks { std.sys.Stdio.eprintln("   track id ${t.id} sound ${t.sound} lang ${t.lang} title [${t.title}] plugin ${t.plugin} on ${t.on}") }; if app.page is .Player { Player.report() } }
+                    if s == "meter" { Player.meter() }
+                    if s.starts_with("drop:") { Player.test_drop(web(arg).view_of()) }
+                    if s == "ms" { std.sys.Stdio.eprintln("since last step ${(now - step_at) / 1000000} ms") }
+                    if s.starts_with("shot:") { snap = arg.clone() }
+                    if s == "quit" { break }
+                }
+                step += 1
+                step_at = now
+                w.invalidate()
+            }
+            if picture && snap.len() == 0 { std.sys.Clock.sleep(std.time.Duration { ns: 4000000 }); continue }
+        }
+        let kind = w.step_host_with(app, mut sh, draw)
+        if !(kind is .Idle) || picture { let _ = sh.present(mut w, kind, picture) }
+        if snap.len() > 0 { let _ = sh.screenshot(snap); snap = "" }
+    }
+    if app.page is .Player && app.recording { app.record_place() }
+    if app.history_dirty { let _ = app.save_history(dir) }
+    if app.diary_dirty { let _ = save_text_file(dir, "diary.txt", diary_text(app.diary)) }
+    if app.watched_dirty { let _ = app.save_watched(dir) }
+    if app.list_dirty { let _ = app.save_list(dir) }
+    0
+}

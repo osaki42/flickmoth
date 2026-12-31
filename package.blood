@@ -1,0 +1,14 @@
+Package {
+    name: "flickmoth"
+    version: "0.1.0"
+    entry: "flickmoth.main"
+    caps: [.Env, .Clock, .Stdio, .Fs]
+    ffi: Ffi {
+        symbols: ["pl_*"]
+        macos: Link {
+            c_sources: ["player.m", "net.m"], c_flags: ["-O2", "-DGL_SILENCE_DEPRECATION"]
+            lib_dirs: ["lib"], libs: ["mpv.2"], frameworks: ["AppKit", "QuartzCore", "OpenGL", "IOKit", "ImageIO"]
+        }
+    }
+    deps: [ Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] } ]
+}

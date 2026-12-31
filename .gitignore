@@ -1,0 +1,14 @@
+# Built by build.sh
+/.blood/
+/build/
+/flickmoth
+/lib/
+
+# Clips and pictures used while testing
+*.mkv
+*.png
+*.ppm
+*.srt
+
+.DS_Store
+.claude/

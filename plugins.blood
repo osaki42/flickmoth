@@ -1,0 +1,566 @@
+/// Reads Stremio-style plugins. A plugin is a web address that answers four kinds of question:
+/// catalog (lists of titles), meta (details), stream (links to play) and subtitles.
+namespace flickmoth
+
+pub struct Extra { name: str, required: bool, options: Vec<str> }
+pub struct Catalog { kind: str, id: str, name: str, extras: Vec<Extra> }
+pub struct Ability { name: str, kinds: Vec<str>, prefixes: Vec<str> }
+pub struct Plugin { base: str, id: str, name: str, about: str, setup: bool, page: bool, off: bool, state: PluginState, catalogs: Vec<Catalog>, abilities: Vec<Ability> }
+@derive(Copy, Eq)
+pub enum PluginState { Checking, Working, Down }
+pub struct Item { id: str, kind: str, name: str, year: str, poster: str, about: str, rating: str, runtime: str, genres: str, video: str, country: str, tmdb: str, age: str, pic: u64 }
+pub struct Episode { id: str, name: str, season: i64, number: i64, date: str }
+pub struct Stream { plugin: str, name: str, about: str, url: str, note: str, headers: Vec<str> }
+pub struct Subtitle { lang: str, url: str, plugin: str, loaded: bool }
+
+fn cursor(text: [u8], key: str) -> Option<std.json.Cursor> from { text } {
+    try { std.json.Cursor.new(text).opt_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+/// The value as plain text, whatever type the plugin chose to send.
+fn text_of(c: std.json.Cursor, key: str) -> str {
+    try {
+        match c.opt_field(key)? {
+            .None => ""
+            .Some(f) => match f.kind()? {
+                .Str => f.as_str()?
+                .Number => std.text.from_utf8_slice(f.raw()?) ?? ""
+                _ => ""
+            }
+        }
+    } catch { std.json.Bad { .. } => "" }
+}
+
+fn flag_of(c: std.json.Cursor, key: str) -> bool {
+    try { c.opt_bool(key)? ?? false } catch { std.json.Bad { .. } => false }
+}
+
+/// A list of texts; anything else in it is skipped.
+fn texts_of(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    try {
+        if c.opt_field(key)? is .Some(list) {
+            let walk = list
+            if walk.kind()? is .Array { while walk.next_elem()? is .Some(e) { if e.kind()? is .Str { out.push(e.as_str()?) } } }
+        }
+    } catch { std.json.Bad { .. } => {} }
+    out
+}
+
+pub fn has(list: Vec<str>, x: str) -> bool { for y in list { if y == x { return true } }; false }
+
+/// Turns whatever was pasted into the plugin's base address, or "" when it is not one.
+pub fn base_of(pasted: str) -> str {
+    let t = pasted.trim()
+    if t.starts_with("stremio://") { t = "https://${t[10..t.len()]}" }
+    if t.starts_with("flickmoth://") { t = "https://${t[12..t.len()]}" }
+    if t.starts_with("https:///") { return "" }
+    let local = t.starts_with("http://127.0.0.1") || t.starts_with("http://localhost")
+    if !t.starts_with("https://") && !local { return "" }
+    if t.ends_with("/manifest.json") { t = "${t[0..t.len() - 14]}" }
+    if t.ends_with("/configure") { t = "${t[0..t.len() - 10]}" }
+    while t.ends_with("/") { t = "${t[0..t.len() - 1]}" }
+    t
+}
+
+pub fn escape(s: str) -> str {
+    let hex = std.bytes.of_str("0123456789ABCDEF")
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(s) {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if plain { out.push(c) } else { out.push('%'); out.push(hex[(c / 16).to_u64()]); out.push(hex[(c % 16).to_u64()]) }
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+pub fn read_plugin(base: str, text: [u8]) -> Option<Plugin> {
+    let c = std.json.Cursor.new(text)
+    let id = text_of(c, "id")
+    let name = text_of(c, "name")
+    if id.len() == 0 || name.len() == 0 { return .None }
+    let p = Plugin { base: base.clone(), id, name, about: one_line(text_of(c, "description")), setup: false, page: false, off: false, state: .Working, catalogs: [], abilities: [] }
+    let kinds = texts_of(c, "types")
+    let prefixes = texts_of(c, "idPrefixes")
+    if cursor(text, "behaviorHints") is .Some(h) { p.setup = flag_of(h, "configurationRequired"); p.page = p.setup || flag_of(h, "configurable") }
+    try {
+        if c.opt_field("resources")? is .Some(list) {
+            let walk = list
+            while walk.next_elem()? is .Some(r) {
+                if r.kind()? is .Str { p.abilities.push(Ability { name: r.as_str()?, kinds: kinds.clone(), prefixes: prefixes.clone() }) } else {
+                    let k = texts_of(r, "types")
+                    let x = texts_of(r, "idPrefixes")
+                    p.abilities.push(Ability { name: text_of(r, "name"), kinds: if k.len() > 0 { k } else { kinds.clone() }, prefixes: if x.len() > 0 { x } else { prefixes.clone() } })
+                }
+            }
+        }
+        if c.opt_field("catalogs")? is .Some(list) {
+            let walk = list
+            while walk.next_elem()? is .Some(g) {
+                let cat = Catalog { kind: text_of(g, "type"), id: text_of(g, "id"), name: text_of(g, "name"), extras: [] }
+                cat.name = cat.name.replace("  ", " ")
+                if cat.name.len() == 0 { cat.name = p.name.clone() }
+                if g.opt_field("extra")? is .Some(xs) {
+                    let each = xs
+                    while each.next_elem()? is .Some(x) {
+                        cat.extras.push(Extra { name: text_of(x, "name"), required: flag_of(x, "isRequired"), options: texts_of(x, "options") })
+                    }
+                } else {
+                    // The older way of saying the same thing.
+                    let must = texts_of(g, "extraRequired")
+                    for x in texts_of(g, "extraSupported") { cat.extras.push(Extra { name: x.clone(), required: has(must, x), options: [] }) }
+                }
+                p.catalogs.push(move cat)
+            }
+        }
+    } catch { std.json.Bad { .. } => {} }
+    .Some(move p)
+}
+
+/// A plugin whose website hasn't answered yet, known only by its link. The link may hold a private key, so only its host is shown.
+pub fn waiting_plugin(base: str, name: str, off: bool) -> Plugin {
+    let parts = base.split("/")
+    Plugin { base: base.clone(), id: base.clone(), name: if name.len() > 0 { name.clone() } else if parts.len() > 2 { parts[2].clone() } else { "Plugin" }, about: "", setup: false, page: false, off, state: .Checking, catalogs: [], abilities: [] }
+}
+
+/// What a plugin gives: "lists", "stream" or "subtitles".
+pub fn Plugin.gives(p: Plugin, what: str) -> bool {
+    if what == "lists" { return p.catalogs.len() > 0 }
+    for a in p.abilities { if a.name == what { return true } }
+    false
+}
+
+/// Whether it has anything to show here: films and shows, not channels or live TV. WatchHub only links to other apps.
+fn Plugin.useful(p: Plugin) -> bool {
+    if p.name == "WatchHub" { return false }
+    for c in p.catalogs { if (c.kind == "movie" || c.kind == "series") && (c.browsable() || c.takes("search")) { return true } }
+    for a in p.abilities { if (a.name == "stream" || a.name == "subtitles") && (a.kinds.len() == 0 || has(a.kinds, "movie") || has(a.kinds, "series")) { return true } }
+    // Before it is set up, a plugin often has no lists to speak of.
+    p.setup
+}
+
+/// Reads one of Stremio's published lists of plugins, leaving out those that do nothing here.
+pub fn read_directory(text: [u8]) -> Vec<Plugin> {
+    let out: Vec<Plugin> = []
+    try {
+        let walk = std.json.Cursor.new(text)
+        while walk.next_elem()? is .Some(c) {
+            let link = text_of(c, "transportUrl")
+            if !link.starts_with("https://") || !link.ends_with("/manifest.json") { continue }
+            if c.opt_field("manifest")? is .Some(f) {
+                if read_plugin(base_of(link), f.raw()?) is .Some(found) { if found.useful() { out.push(found.clone()) } }
+            }
+        }
+    } catch { std.json.Bad { .. } => {} }
+    out
+}
+
+pub struct SavedPlugin { base: str, name: str, off: bool }
+
+/// One plugin per line: link, name, on or off. Older files hold only the link.
+pub fn read_saved_plugins(text: str) -> Vec<SavedPlugin> {
+    let out: Vec<SavedPlugin> = []
+    for line in text.split("\n") {
+        let f = line.split("\t")
+        let base = f[0].trim().clone()
+        if base.len() > 0 { out.push(SavedPlugin { base, name: if f.len() > 1 { f[1].trim().clone() } else { "" }, off: f.len() > 2 && f[2].trim() == "off" }) }
+    }
+    out
+}
+
+pub fn Plugin.can(p: Plugin, what: str, kind: str, id: str) -> bool {
+    if p.off { return false }
+    for a in p.abilities {
+        if a.name != what || !(a.kinds.len() == 0 || has(a.kinds, kind)) { continue }
+        if a.prefixes.len() == 0 { return true }
+        for x in a.prefixes { if id.starts_with(x) { return true } }
+    }
+    false
+}
+
+pub fn Catalog.takes(c: Catalog, name: str) -> bool { for x in c.extras { if x.name == name { return true } }; false }
+
+/// Whether it can be shown as a plain list: everything it insists on has a ready answer.
+pub fn Catalog.browsable(c: Catalog) -> bool { for x in c.extras { if x.required && x.options.len() == 0 { return false } }; true }
+
+pub fn Catalog.link(c: Catalog, base: str, search: str, genre: str, skip: u64) -> str {
+    let extra = ""
+    if search.len() > 0 { extra = "search=${escape(search)}" }
+    for x in c.extras {
+        let pick = if x.name == "genre" && has(x.options, genre) { genre.clone() } else if x.required && x.options.len() > 0 { x.options[0].clone() } else { "" }
+        if pick.len() > 0 { extra = "$extra${if extra.len() > 0 { "&" } else { "" }}${x.name}=${escape(pick)}" }
+    }
+    if skip > 0 { extra = "$extra${if extra.len() > 0 { "&" } else { "" }}skip=$skip" }
+    "$base/catalog/${escape(c.kind)}/${escape(c.id)}${if extra.len() > 0 { "/" } else { "" }}$extra.json"
+}
+
+fn item_of(c: std.json.Cursor) -> Item {
+    let genres = ""
+    for g in texts_of(c, "genres") { genres = "$genres${if genres.len() > 0 { ", " } else { "" }}$g" }
+    let year = text_of(c, "releaseInfo")
+    if year.len() == 0 { year = text_of(c, "year") }
+    let video = ""
+    try { if c.opt_field("behaviorHints")? is .Some(h) { video = text_of(h, "defaultVideoId") } } catch { std.json.Bad { .. } => {} }
+    Item {
+        id: text_of(c, "id"), kind: text_of(c, "type"), name: text_of(c, "name"), year, poster: text_of(c, "poster"), about: one_line(text_of(c, "description"))
+        rating: text_of(c, "imdbRating"), runtime: text_of(c, "runtime"), genres, video, country: text_of(c, "country"), tmdb: text_of(c, "moviedb_id"), age: "", pic: 0
+    }
+}
+
+pub fn read_items(text: [u8]) -> Vec<Item> {
+    let out: Vec<Item> = []
+    if cursor(text, "metas") is .Some(list) {
+        let walk = list
+        try { while walk.next_elem()? is .Some(m) { let it = item_of(m); if it.id.len() > 0 && it.name.len() > 0 { out.push(move it) } } } catch { std.json.Bad { .. } => {} }
+    }
+    out
+}
+
+pub fn read_details(text: [u8]) -> Option<(Item, Vec<Episode>)> {
+    match cursor(text, "meta") {
+        .None => .None
+        .Some(m) => {
+            let it = item_of(m)
+            if it.id.len() == 0 { return .None }
+            let eps: Vec<Episode> = []
+            try {
+                if m.opt_field("videos")? is .Some(list) {
+                    let walk = list
+                    while walk.next_elem()? is .Some(v) {
+                        let name = text_of(v, "name")
+                        if name.len() == 0 { name = text_of(v, "title") }
+                        let number = v.opt_i64("episode")? ?? (v.opt_i64("number")? ?? 0)
+                        let date = text_of(v, "released")
+                        eps.push(Episode { id: text_of(v, "id"), name, season: v.opt_i64("season")? ?? 0, number, date: if date.len() >= 10 { "${date[0..10]}" } else { "" } })
+                    }
+                }
+            } catch { std.json.Bad { .. } => {} }
+            eps.sort_by { a, b => if a.season != b.season { a.season.cmp(b.season) } else { a.number.cmp(b.number) } }
+            .Some((move it, move eps))
+        }
+    }
+}
+
+pub fn is_web(url: str) -> bool { url.starts_with("https://") || url.starts_with("http://") }
+
+pub fn read_streams(plugin: str, text: [u8]) -> Vec<Stream> {
+    let out: Vec<Stream> = []
+    if cursor(text, "streams") is .Some(list) {
+        let walk = list
+        try {
+            while walk.next_elem()? is .Some(c) {
+                let about = text_of(c, "description")
+                if about.len() == 0 { about = text_of(c, "title") }
+                let s = Stream { plugin: plugin.clone(), name: one_line(text_of(c, "name")), about: one_line(about), url: text_of(c, "url"), note: "", headers: [] }
+                if s.name.len() == 0 { s.name = plugin.clone() }
+                // Only ordinary web links are handed to the player.
+                if !is_web(s.url) {
+                    s.url = ""
+                    s.note = if text_of(c, "infoHash").len() > 0 { "Torrent only" } else if text_of(c, "ytId").len() > 0 { "YouTube only" } else { "Opens on another site" }
+                }
+                if c.opt_field("behaviorHints")? is .Some(h) {
+                    if h.opt_field("proxyHeaders")? is .Some(p) {
+                        if p.opt_field("request")? is .Some(r) {
+                            let each = r
+                            while each.next_field()? is .Some(f) {
+                                let v = f.value
+                                if v.kind()? is .Str { let line = "${f.key_str()?}: ${v.as_str()?}"; if !line.contains("\n") && !line.contains("\r") { s.headers.push(line) } }
+                            }
+                        }
+                    }
+                }
+                out.push(move s)
+            }
+        } catch { std.json.Bad { .. } => {} }
+    }
+    out
+}
+
+/// Plugin subtitle links: at most twenty per language and two hundred in all.
+pub fn read_subtitles(plugin: str, text: [u8]) -> Vec<Subtitle> {
+    let out: Vec<Subtitle> = []
+    if cursor(text, "subtitles") is .Some(list) {
+        let walk = list
+        try {
+            while walk.next_elem()? is .Some(c) {
+                let lang = text_of(c, "lang")
+                let url = text_of(c, "url")
+                if !is_web(url) || out.len() >= 200 { continue }
+                let key = lang_key(lang)
+                let same: u64 = 0
+                for s in out { if lang_key(s.lang) == key { same += 1 } }
+                if same < 20 { out.push(Subtitle { lang, url, plugin: plugin.clone(), loaded: false }) }
+            }
+        } catch { std.json.Bad { .. } => {} }
+    }
+    out
+}
+
+/// Joins the lines of a text, so it fits a row.
+pub fn one_line(s: str) -> str {
+    let out = ""
+    for part in s.split("\n") {
+        let p = part.trim()
+        if p.len() > 0 { out = "$out${if out.len() > 0 { "  " } else { "" }}$p" }
+    }
+    out
+}
+
+/// Cuts a long text and marks the cut.
+pub fn cut(text: str, most: u64) -> str {
+    let n: u64 = 0
+    let at: u64 = 0
+    let i: u64 = 0
+    for b in std.bytes.of_str(text) {
+        if b & 0xC0 != 0x80 { if n == most - 1 { at = i }; n += 1 }
+        i += 1
+    }
+    if n <= most { return text.clone() }
+    "${text[0..at].trim()}…"
+}
+
+/// The age rating in TMDB's answer, for a film or a show: America's, or else India's, Britain's or Germany's.
+pub fn read_age(text: [u8]) -> str {
+    let found: [str; 4] = ["", "", "", ""]
+    if cursor(text, "results") is .Some(list) {
+        let walk = list
+        try {
+            while walk.next_elem()? is .Some(c) {
+                let land = text_of(c, "iso_3166_1")
+                let at: u64 = if land == "US" { 0 } else if land == "IN" { 1 } else if land == "GB" { 2 } else if land == "DE" { 3 } else { 4 }
+                if at == 4 { continue }
+                let mark = text_of(c, "rating")
+                if c.opt_field("release_dates")? is .Some(dates) {
+                    let each = dates
+                    while each.next_elem()? is .Some(x) { if age_band(mark) == 0 { mark = text_of(x, "certification") } }
+                }
+                if age_band(mark) > 0 { found[at] = mark }
+            }
+        } catch { std.json.Bad { .. } => {} }
+    }
+    for f in found { if f.len() > 0 { return f.clone() } }
+    ""
+}
+
+/// Puts the many national marks into four groups: 1 for all ages, 2 parental guidance, 3 teens, 4 adults, 0 unknown.
+pub fn age_band(mark: str) -> u64 {
+    if has(["G", "U", "TV-G", "TV-Y", "0", "6"], mark) { 1 }
+    else if has(["PG", "TV-PG", "TV-Y7", "TV-Y7-FV", "UA 7+", "U/A 7+"], mark) { 2 }
+    else if has(["PG-13", "TV-14", "12", "12A", "15", "16", "UA", "U/A", "UA 13+", "U/A 13+", "UA 16+", "U/A 16+"], mark) { 3 }
+    else if has(["R", "NC-17", "TV-MA", "A", "S", "18", "R18"], mark) { 4 } else { 0 }
+}
+
+/// How sharp a stream says it is: 1 for 4K, 2 for 1080p, 3 for 720p, 0 when it is something else.
+pub fn sharpness(x: Stream) -> u64 {
+    let t = "${x.name} ${x.about}"
+    if t.contains("2160") || t.contains("4K") || t.contains("4k") { 1 } else if t.contains("1080") { 2 } else if t.contains("720") { 3 } else { 0 }
+}
+
+test "plugin addresses are cleaned up" {
+    assert base_of(" stremio://a.example/x/manifest.json ") == "https://a.example/x"
+    assert base_of("https://a.example/manifest.json") == "https://a.example"
+    assert base_of("https://a.example/k=1/configure") == "https://a.example/k=1"
+    assert base_of("http://127.0.0.1:9/manifest.json") == "http://127.0.0.1:9"
+    assert base_of("http://a.example/manifest.json") == ""
+    assert base_of("file:///etc/passwd") == ""
+    assert escape("tt09:1:4 é") == "tt09%3A1%3A4%20%C3%A9"
+}
+
+test "both styles of plugin are understood" {
+    let a = read_plugin("https://x", std.bytes.of_str("{\"id\":\"a\",\"name\":\"A\",\"types\":[\"movie\"],\"idPrefixes\":[\"tt\"],\"resources\":[\"stream\",{\"name\":\"meta\",\"types\":[\"series\"],\"idPrefixes\":[\"kitsu\"]}],\"catalogs\":[{\"type\":\"movie\",\"id\":\"new\",\"extra\":[{\"name\":\"genre\",\"isRequired\":true,\"options\":[\"2026\"]},{\"name\":\"skip\"}]},{\"type\":\"movie\",\"id\":\"s\",\"extraSupported\":[\"search\"],\"extraRequired\":[\"search\"]}]}").view_of())
+    if move a is .Some(p) {
+        assert p.can("stream", "movie", "tt1") && !p.can("stream", "movie", "kitsu:1") && !p.can("stream", "series", "tt1")
+        assert p.can("meta", "series", "kitsu:1") && !p.can("meta", "movie", "tt1")
+        assert p.catalogs[0].browsable() && !p.catalogs[1].browsable() && p.catalogs[1].takes("search")
+        assert p.catalogs[0].link("https://x", "", "", 50) == "https://x/catalog/movie/new/genre=2026&skip=50.json"
+        assert p.catalogs[1].link("https://x", "big hen", "", 0) == "https://x/catalog/movie/s/search=big%20hen.json"
+    } else { assert false }
+    assert read_plugin("https://x", std.bytes.of_str("<html>not a plugin").view_of()) is .None
+}
+
+test "only web links are playable" {
+    let s = read_streams("P", std.bytes.of_str("{\"streams\":[{\"name\":\"HD\\n1080p\",\"title\":\"a\\nb\",\"url\":\"https://x/f.mkv\",\"behaviorHints\":{\"proxyHeaders\":{\"request\":{\"Referer\":\"https://y\"}}}},{\"infoHash\":\"ab\"},{\"url\":\"file:///etc/passwd\"}]}").view_of())
+    assert s.len() == 3
+    assert s[0].name == "HD  1080p" && s[0].url == "https://x/f.mkv" && s[0].headers[0] == "Referer: https://y"
+    assert s[1].url == "" && s[1].note == "Torrent only"
+    assert s[2].url == ""
+}
+
+test "details list episodes in order and survive odd types" {
+    let d = read_details(std.bytes.of_str("{\"meta\":{\"id\":\"tt1\",\"name\":\"Show\",\"type\":\"series\",\"imdbRating\":7.5,\"runtime\":null,\"videos\":[{\"id\":\"b\",\"title\":\"Two\",\"season\":1,\"episode\":2},{\"id\":\"a\",\"name\":\"One\",\"season\":1,\"number\":1}]}}").view_of())
+    if move d is .Some(x) { assert x.0.rating == "7.5" && x.1[0].id == "a" && x.1[1].name == "Two" } else { assert false }
+    assert cut("abcdefgh", 5) == "abcd…"
+}
+
+test "language names know common codes and fall back cleanly" {
+    assert lang_name("eng") == "English" && lang_name("en") == "English"
+    assert lang_name("hin") == "Hindi" && lang_name("hi") == "Hindi"
+    assert lang_name("spa") == "Spanish" && lang_name("es") == "Spanish"
+    assert lang_name("fre") == "French" && lang_name("fra") == "French" && lang_name("fr") == "French"
+    assert lang_name("ger") == "German" && lang_name("deu") == "German" && lang_name("de") == "German"
+    assert lang_name("chi") == "Chinese" && lang_name("zho") == "Chinese" && lang_name("zh") == "Chinese"
+    assert lang_name("dut") == "Dutch" && lang_name("nld") == "Dutch" && lang_name("nl") == "Dutch"
+    assert lang_name("pob") == "Portuguese" && lang_name("por") == "Portuguese" && lang_name("pt") == "Portuguese"
+    assert lang_name("xyz") == "XYZ"
+    assert lang_name("") == "Unknown"
+    assert lang_key("en-US") == "eng" && lang_key("pt_BR") == "por" && lang_name("nb") == "Norwegian"
+    assert lang_key("en") == "eng" && lang_key("fra") == "fre" && lang_key("pob") == "por"
+}
+
+test "plugin subtitles keep their language, plugin and limits" {
+    let rows = ""
+    for i in 0..23u64 { rows = "$rows${if rows.len() > 0 { "," } else { "" }}{\"lang\":\"spa\",\"url\":\"https://x/spa$i.srt\"}" }
+    let j = "{\"subtitles\":[$rows,{\"lang\":\"eng\",\"url\":\"https://x/e0.srt\"},{\"lang\":\"en\",\"url\":\"https://x/e1.srt\"},{\"lang\":\"hin\",\"url\":\"https://x/h.srt\"},{\"lang\":\"fre\",\"url\":\"file:///bad\"}]}"
+    let subs = read_subtitles("Test plugin", std.bytes.of_str(j).view_of())
+    assert subs.len() == 23
+    let spa: u64 = 0
+    let eng: u64 = 0
+    let hin: u64 = 0
+    for s in subs {
+        assert s.plugin == "Test plugin" && s.url.starts_with("https://")
+        if lang_key(s.lang) == "spa" { spa += 1 }
+        if lang_key(s.lang) == "eng" { eng += 1 }
+        if lang_key(s.lang) == "hin" { hin += 1 }
+    }
+    assert spa == 20 && eng == 2 && hin == 1
+    let many = ""
+    for i in 0..11u64 { for k in 0..20u64 { many = "$many{\"lang\":\"x$i\",\"url\":\"https://x/$i-$k.srt\"}," } }
+    let all = read_subtitles("P", std.bytes.of_str("{\"subtitles\":[$many{\"lang\":\"z\",\"url\":\"https://x/z.srt\"}]}").view_of())
+    assert all.len() == 200
+}
+
+test "settings keep good values and ignore broken lines" {
+    let good = read_settings("subtitle_language=spa\nsubtitles=off\nsize=130\nheight=15\nsound_language=hi\nvolume=150\n")
+    assert good.lang == "spa" && !good.subs && good.size == 130 && good.height == 15 && good.sound == "hin" && good.volume == 150
+    let broken = read_settings("subtitle_language=\nsubtitles=maybe\nsize=abc\nheight=7\nsound_language=waytoolong\nvolume=999\nthis line has no equals\n")
+    assert broken.lang == "eng" && broken.subs && broken.size == 100 && broken.height == 0 && broken.sound == "" && broken.volume == 100
+    let some = read_settings("size=120\nbroken line\nheight=25\n")
+    assert some.size == 120 && some.height == 25 && some.lang == "eng" && some.subs && some.volume == 100
+}
+
+test "subtitle languages include owner, film, unknown and plugin-only" {
+    let film: Vec<str> = ["eng", "", "spa"]
+    let plugins: Vec<str> = ["eng", "hin", "hin", "tam"]
+    let all = lang_options("eng", film, plugins)
+    assert all.len() == 5
+    assert all[0] == "eng" && all[1] == "" && all[2] == "spa" && all[3] == "hin" && all[4] == "tam"
+    assert lang_name(all[1]) == "Unknown"
+    let p = parse_tracks("audio\t1\teng\tOriginal\t0\t1\nsub\t2\ten\t\t0\t0\nsub\t3\tspa")
+    assert p.len() == 2 && p[0].sound && !p[1].sound && p[1].lang == "en"
+}
+
+test "history lines round-trip and broken lines are skipped" {
+    let a = Seen { id: "tt1", kind: "movie", name: "A\tB\nC", poster: "https://x/p.jpg", episode: "", episode_name: "", at: 37.5, length: 300.0, done: false, when: 0, hidden: false }
+    let b = Seen { id: "show1", kind: "series", name: "Test Show", poster: "", episode: "show1:1:2", episode_name: "1. Part 2", at: 0.0, length: 0.0, done: false, when: 0, hidden: false }
+    let text = "${history_line(a.clone())}broken line here\n${history_line(b.clone())}too\tfew\n"
+    let out = read_history(text)
+    assert out.len() == 2
+    assert out[0].id == "tt1" && out[0].name == "A B C" && out[0].at == 37.5 && out[0].length == 300.0 && !out[0].done
+    assert out[1].id == "show1" && out[1].episode == "show1:1:2" && out[1].episode_name == "1. Part 2"
+}
+
+test "finished rule uses 95 percent or the last 60 seconds under 20 minutes" {
+    assert finished(285.0, 300.0)
+    assert finished(240.0, 300.0)
+    assert !finished(239.0, 300.0)
+    assert finished(1140.0, 1200.0)
+    assert !finished(1139.0, 1200.0)
+    assert finished(1199.0, 1200.0)
+    assert !finished(60.0, 3600.0)
+    assert !finished(0.0, 300.0)
+}
+
+test "next episode follows the list across a season" {
+    let eps: Vec<Episode> = [
+        Episode { id: "s1e1", name: "One", season: 1, number: 1, date: "" },
+        Episode { id: "s1e2", name: "Two", season: 1, number: 2, date: "" },
+        Episode { id: "s2e1", name: "Three", season: 2, number: 1, date: "" }
+    ]
+    if next_episode(eps.clone(), "s1e1") is .Some(e) { assert e.id == "s1e2" } else { assert false }
+    if next_episode(eps.clone(), "s1e2") is .Some(e) { assert e.id == "s2e1" } else { assert false }
+    assert next_episode(eps.clone(), "s2e1") is .None
+    assert next_episode(eps, "missing") is .None
+}
+
+test "a list is asked for one genre only when it offers it" {
+    let c = Catalog { kind: "movie", id: "top", name: "Popular", extras: [Extra { name: "genre", required: false, options: ["Action", "Sci-Fi"] }] }
+    assert c.link("b", "", "Sci-Fi", 50) == "b/catalog/movie/top/genre=Sci-Fi&skip=50.json"
+    assert c.link("b", "", "War", 0) == "b/catalog/movie/top.json"
+}
+
+fn titles_for(mut s: App, picks: Vec<u64>) -> str {
+    s.items = []
+    s.picks = picks.clone()
+    let found: Vec<Item> = []
+    for (id, year, country, rating, genres) in [("a", "2019", "Denmark, Sweden", "7.5", "Drama"), ("b", "2016-2020", "West Germany", "8.1", "Drama, War"), ("c", "1975", "Japan", "9", "Comedy"), ("d", "2021", "", "", "Drama")] {
+        found.push(Item { id: id.clone(), kind: "movie", name: id.clone(), year: year.clone(), poster: "", about: "", rating: rating.clone(), runtime: "", genres: genres.clone(), video: "", country: country.clone(), tmdb: "", age: "", pic: 0 })
+    }
+    let _ = s.add_items(move found)
+    let names = ""
+    for i in s.shown() { names = "$names${s.items[i].id}" }
+    names
+}
+
+test "filters by genre, year, country and rating, and sorts" {
+    let s = App.new()
+    assert titles_for(mut s, [0, 0, 0, 0, 0, 0, 0, 0]) == "abcd"
+    assert titles_for(mut s, [0, 0, 8, 0, 0, 0, 0, 1]) == "bad"
+    assert titles_for(mut s, [0, 0, 0, 3, 0, 0, 1, 0]) == "b"
+    assert titles_for(mut s, [0, 0, 0, 0, 0, 2, 0, 2]) == "ab"
+    assert titles_for(mut s, [0, 0, 0, 0, 0, 6, 0, 0]) == "c"
+}
+
+test "history: hiding keeps it, removing forgets the place and the ticks" {
+    let s = App.new()
+    s.seen = read_history("tt1\tseries\tShow\t\ttt1:1:2\t2. Two\t50\t100\t0\ntt2\tmovie\tFilm\t\t\t\t9\t99\t1\t86400\t1\n")
+    s.watched = ["tt1:1:1", "tt10:1:1"]
+    assert s.seen.len() == 2 && s.seen[0].when == 0 && s.seen[1].when == 86400 && s.seen[1].hidden
+    s.hide_seen("tt1")
+    assert s.seen.len() == 2 && s.seen[0].hidden && s.seen[0].at == 50.0
+    s.remove_seen("tt1")
+    assert s.seen.len() == 1 && s.watched.len() == 1 && s.watched[0] == "tt10:1:1"
+}
+
+test "settings keep the new choices, and old files still work" {
+    assert read_settings("volume=80\n").auto_next && !read_settings("volume=80\n").shows
+    let st = read_settings("next_episode=off\nhome=shows\n")
+    assert !st.auto_next && st.shows
+}
+
+test "age ratings: America first, then others, unrated skipped" {
+    assert read_age(std.bytes.of_str("{\"results\":[{\"iso_3166_1\":\"DE\",\"release_dates\":[{\"certification\":\"12\"}]},{\"iso_3166_1\":\"US\",\"release_dates\":[{\"certification\":\"\"},{\"certification\":\"R\"}]}]}")) == "R"
+    assert read_age(std.bytes.of_str("{\"results\":[{\"iso_3166_1\":\"US\",\"rating\":\"NR\"},{\"iso_3166_1\":\"IN\",\"rating\":\"A\"}]}")) == "A"
+    assert read_age(std.bytes.of_str("{\"results\":[]}")) == ""
+}
+
+test "sharpness is read from a stream's own words" {
+    let x = Stream { plugin: "", name: "Torrentio 4k", about: "", url: "", note: "", headers: [] }
+    assert sharpness(x) == 1
+    x.name = "Clip"
+    x.about = "Film.2021.1080p.WEB"
+    assert sharpness(x) == 2
+    x.about = "Film DVD"
+    assert sharpness(x) == 0
+}
+
+test "Stremio's lists of plugins, and the saved file" {
+    let text = "[{\"transportUrl\":\"https://a.example/manifest.json\",\"manifest\":{\"id\":\"a\",\"name\":\"A\",\"behaviorHints\":{\"configurable\":true},\"resources\":[\"stream\"],\"types\":[\"movie\"]}},{\"transportUrl\":\"http://127.0.0.1:1/manifest.json\",\"manifest\":{\"id\":\"b\",\"name\":\"B\",\"resources\":[\"stream\"]}}]"
+    let found = read_directory(std.bytes.of_str(text))
+    assert found.len() == 1 && found[0].base == "https://a.example" && found[0].page && !found[0].setup && found[0].gives("stream") && !found[0].gives("lists")
+    let s = read_saved_plugins("https://old.example/x\nhttps://b.example\tBee\toff\n\n")
+    assert s.len() == 2 && s[0].name == "" && !s[0].off && s[1].name == "Bee" && s[1].off
+    assert waiting_plugin("https://host.example/secret", "", false).name == "host.example"
+    assert base_of("flickmoth://a.example/manifest.json") == "https://a.example" && base_of("stremio:///detail/movie/tt1") == ""
+}
+
+test "a plugin that is off gives nothing, and a set-up copy replaces the built-in one" {
+    let s = App.new()
+    for id in ["main", "lists", "other"] { let p = waiting_plugin("https://$id.example", id, false); p.id = id.clone(); p.abilities.push(Ability { name: "stream", kinds: [], prefixes: [] }); s.plugins.push(p.clone()) }
+    assert s.plugins[1].can("stream", "movie", "tt1")
+    let mine = waiting_plugin("https://lists.example/mine", "Mine", false)
+    mine.id = "lists"
+    s.place_plugin(mine.clone())
+    assert s.plugins.len() == 4 && s.plugins[1].off && !s.plugins[1].can("stream", "movie", "tt1")
+    mine.base = "https://lists.example/newer"
+    s.place_plugin(mine.clone())
+    assert s.plugins.len() == 4 && s.plugins[3].base == "https://lists.example/newer"
+}
