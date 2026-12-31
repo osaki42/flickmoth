@@ -18,6 +18,7 @@ if ! otool -D "$MPV" | grep -q "^$MPV$"; then
   otool -l "$MPV" | grep -q "path @loader_path " || install_name_tool -add_rpath @loader_path "$MPV"
   codesign --force --sign - "$MPV"
 fi
+blood pkg fetch   # Blood's own packages, the versions in package.lock
 blood check
 blood test
 blood build flickmoth.main -o flickmoth
